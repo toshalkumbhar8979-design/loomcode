@@ -96,6 +96,7 @@ test("permissionArg extracts the right argument per tool", () => {
   expect(p.permissionArg("bash", { command: "ls -la" })).toBe("ls -la");
   expect(p.permissionArg("read", { filePath: "src/a.js" }, "C:/proj")).toBe("C:/proj/src/a.js");
   expect(p.permissionArg("repo_map", { path: "src" }, "C:/proj")).toBe("C:/proj/src");
+  expect(p.permissionArg("tool_search", { query: "browser" })).toBe("browser");
   expect(p.permissionArg("edit", { filePath: "src/a.js" }, "C:/proj")).toBe("C:/proj/src/a.js");
   expect(p.permissionArg("task", { agent: "explore" })).toBe("explore");
   expect(p.permissionArg("skill", { name: "cad" })).toBe("cad");
@@ -116,6 +117,7 @@ test("legacy check/checkRule/loadRules API unchanged", async () => {
 test("setAuto toggles the auto flag; task/skill/webfetch map to permission keys", () => {
   expect(TOOL_TO_PERMISSION.write).toBe("edit");
   expect(TOOL_TO_PERMISSION.repo_map).toBe("read");
+  expect(TOOL_TO_PERMISSION.tool_search).toBe("read");
   expect(TOOL_TO_PERMISSION.todowrite).toBe(null);
   const p = pm({});
   expect(p.auto).toBe(false);

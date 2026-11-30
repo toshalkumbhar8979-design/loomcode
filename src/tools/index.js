@@ -1255,6 +1255,45 @@ const TOOLS = {
       }
     }
   },
+  tool_search: {
+    name: 'tool_search',
+    description: 'Search deferred tools by name or capability and load them for the next turn. Deferred tools are optional built-ins (browser, sandbox, lsp, ask, tasks, mcp) and MCP server tools, which are omitted from the schema when adaptive tool loading is active. Use a concrete tool name or keywords such as "github issue" or "postgres query".',
+    parameters: {
+      query: { type: 'string', required: true, description: 'Tool name or capability keywords, e.g. "browser", "lsp diagnostics", or "github issue"' },
+      limit: { type: 'number', required: false, description: 'Max matching tools to load (default 5, max 10)' },
+    },
+    async execute(params, ctx) {
+      const query = String(params.query || '').trim();
+      if (!query) return { error: 'tool_search needs a non-empty query.' };
+      const limit = Math.max(1, Math.min(Number(params.limit) || 5, 10));
+      const all = await getAllToolDefinitions('build');
+      const session = ctx && ctx.parentSession;
+      let available = all;
+      if (session && session.agent) {
+        try {
+          const { filterToolDefs } = require('../core/agents');
+          available = filterToolDefs(session.agent, all);
+        } catch {}
+      }
+      const deferred = available.filter((d) => isDeferredToolName(d.name));
+      if (!deferred.length) return 'No deferred tools are configured; every available tool is already loaded.';
+      const matches = searchToolDefs(deferred, query, limit);
+      if (!matches.length) {
+        const names = deferred.slice(0, 30).map((d) => d.name).join(', ');
+        return 'No deferred tools matched "' + query + '". Available: ' + names + (deferred.length > 30 ? ' ...' : '');
+      }
+      if (session) {
+        if (!(session._loadedTools instanceof Set)) session._loadedTools = new Set();
+        for (const match of matches) session._loadedTools.add(match.name);
+      }
+      const lines = matches.map((d) => {
+        const props = d.input_schema && d.input_schema.properties ? Object.keys(d.input_schema.properties) : [];
+        const desc = String(d.description || '').split('\n')[0].slice(0, 220);
+        return '- ' + d.name + ': ' + desc + (props.length ? ' (params: ' + props.join(', ') + ')' : '');
+      });
+      return 'Loaded ' + matches.length + ' tool(s) for the next turn:\n' + lines.join('\n');
+    },
+  },
   webfetch: {
     name: 'webfetch',
     description: 'Fetch content from a URL.',
@@ -1657,20 +1696,78 @@ const TOOLS = {
   },
 };
 
+// Optional tools are useful but not needed on every turn. When the full schema
+// exceeds the budget, they move behind tool_search; the model loads just the
+// ones it needs, and the following turn includes their schemas.
+const OPTIONAL_TOOL_NAMES = new Set(['sandbox', 'tasks', 'ask', 'browser', 'mcp', 'lsp']);
+const TOOL_SCHEMA_BUDGET_CHARS = 16000;
+const BASE_TOOL_NAMES = Object.keys(TOOLS);
+
+function isDeferredToolName(name) {
+  return OPTIONAL_TOOL_NAMES.has(name) || String(name).indexOf('mcp__') === 0;
+}
+
+function toolDefinition(tool) {
+  return {
+    name: tool.name,
+    description: tool.description,
+    input_schema: {
+      type: 'object',
+      properties: tool.parameters,
+      required: Object.keys(tool.parameters).filter(k => tool.parameters[k].required),
+    },
+  };
+}
+
 function getToolDefinitions(mode = 'build') {
-  const names = mode === 'chat' ? [] : mode === 'plan' ? READ_ONLY_TOOLS : Object.keys(TOOLS);
-  return names.map(t => {
-    const tool = TOOLS[t];
-    return {
-      name: tool.name,
-      description: tool.description,
-      input_schema: {
-        type: 'object',
-        properties: tool.parameters,
-        required: Object.keys(tool.parameters).filter(k => tool.parameters[k].required),
-      },
-    };
-  });
+  const names = mode === 'chat' ? [] : mode === 'plan' ? READ_ONLY_TOOLS : BASE_TOOL_NAMES;
+  return names.map(t => toolDefinition(TOOLS[t]));
+}
+
+function searchToolDefs(defs, query, limit = 5) {
+  const q = String(query || '').trim().toLowerCase();
+  if (!q) return [];
+  const terms = q.split(/\s+/).filter(Boolean);
+  return defs
+    .map((d) => {
+      const name = String(d.name || '').toLowerCase();
+      const desc = String(d.description || '').toLowerCase();
+      let score = name === q ? 100 : 0;
+      for (const term of terms) {
+        if (name === term) score += 30;
+        else if (name.includes(term)) score += 12;
+        if (desc.includes(term)) score += 4;
+      }
+      return score > 0 ? { d, score } : null;
+    })
+    .filter(Boolean)
+    .sort((a, b) => b.score - a.score || String(a.d.name).localeCompare(String(b.d.name)))
+    .slice(0, Math.max(1, Math.min(Number(limit) || 5, 10)))
+    .map((x) => x.d);
+}
+
+/**
+ * @param {Array<{name: string}>} defs
+ * @param {{mode?: string, loaded?: Set<string>, config?: object}} [opts]
+ * @returns {Array<{name: string}>}
+ */
+function selectToolDefinitions(defs, opts = {}) {
+  const mode = opts.mode || 'build';
+  if (mode === 'chat') return [];
+  const config = opts.config || {};
+  const setting = config.toolSchemaMode === 'all' || config.toolSchemaMode === 'search'
+    ? config.toolSchemaMode
+    : 'auto';
+  const deferred = defs.filter((d) => isDeferredToolName(d.name));
+  if (!deferred.length) return defs;
+  if (setting === 'all') return defs;
+  // Without tool_search in this agent's list, hiding a deferred tool would make
+  // it unreachable. Keep the full schema instead.
+  if (!defs.some((d) => d.name === 'tool_search')) return defs;
+  const adaptive = setting === 'search' || JSON.stringify(defs).length > TOOL_SCHEMA_BUDGET_CHARS;
+  if (!adaptive) return defs;
+  const loaded = opts.loaded instanceof Set ? opts.loaded : new Set();
+  return defs.filter((d) => !isDeferredToolName(d.name) || loaded.has(d.name));
 }
 
 // Session-level tool-result cap: a tool that returns megabytes (huge bash
@@ -1777,4 +1874,4 @@ async function getAllToolDefinitions(mode = 'build') {
   }
 }
 
-module.exports = { TOOLS, MODES, READ_ONLY_TOOLS, getToolDefinitions, getAllToolDefinitions, executeTool, isPrivateAddress, truncateToolText, windowsShellCommand };
+module.exports = { TOOLS, MODES, READ_ONLY_TOOLS, getToolDefinitions, getAllToolDefinitions, selectToolDefinitions, searchToolDefs, TOOL_SCHEMA_BUDGET_CHARS, executeTool, isPrivateAddress, truncateToolText, windowsShellCommand };

@@ -23,7 +23,8 @@ An AI-powered coding agent for the terminal with multi-provider support and a fu
 - OpenCode-style agents — primary agents (`build`/`plan`/`chat`) plus delegating subagents (`explore`, `scout`, `general`) invoked automatically via the `task` tool or manually via `@agent` mentions
 - LOOM.md / AGENTS.md project memory (cwd + parent directories) 
 - Multi-provider: Anthropic, OpenAI, NVIDIA, Google Gemini, OpenRouter, Local (Ollama) — with automatic retries (Retry-After aware), rate-limit waits, quota-driven model switching, and compact-and-retry on context overflow
-- Built-in tools: read, write, edit (multi-edit), bash (timeouts + interrupt), grep/glob (ripgrep-accelerated), repo_map (ranked file/symbol map), webfetch, todowrite, todoread, tasks — results capped at 100k chars
+- Built-in tools: read, write, edit (multi-edit), bash (timeouts + interrupt), grep/glob (ripgrep-accelerated), repo_map (ranked file/symbol map), tool_search (loads deferred schemas), webfetch, todowrite, todoread, tasks — results capped at 100k chars
+- Adaptive tool schemas: optional built-ins and MCP tools load on demand through `tool_search`, keeping requests lean when servers expose many tools
 - Opt-in formatter + LSP verification: `formatter: true` formats writes/edits; `lsp: true` appends fresh diagnostics to the same tool result so the agent fixes type/lint errors in the same turn
 - Agentic tool loop (multiple tool calls per turn)
 - MCP (Model Context Protocol) server integration — MCP tools are permission-gated (`mcp` rule, default ask)
@@ -454,6 +455,9 @@ Config is stored at `~/.loom/config.json` (permissions: 0600). Includes:
 - `maxTokens`, `temperature` — model settings
 - `requestTimeoutMs`, `toolTimeoutMs`, `subagentTimeoutMs` — hard production
   limits for model calls, tools, and delegated work (defaults: 10m, 3m, 15m)
+- `toolSchemaMode` — `auto` (default) hides optional/MCP schemas only when the
+  full schema exceeds the budget; `search` always hides them behind
+  `tool_search`; `all` always sends every schema
 - `permission` — OpenCode-style permission tree (see below)
 - `permissionRules` — rules saved from the permission popup ("Always allow"/"Never")
 - `formatter`, `lsp` — opt-in post-edit formatting and LSP diagnostics (both

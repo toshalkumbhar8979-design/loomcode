@@ -27,7 +27,7 @@ function tmpFile(name, content) {
 
 test("getToolDefinitions: build exposes all base tools", () => {
   const defs = tools.getToolDefinitions("build");
-  expect(defs.map((d) => d.name).sort()).toEqual(["ask", "bash", "browser", "edit", "glob", "grep", "lsp", "mcp", "read", "repo_map", "sandbox", "spawn_agents", "task", "tasks", "todoread", "todowrite", "webfetch", "websearch", "write"]);
+  expect(defs.map((d) => d.name).sort()).toEqual(["ask", "bash", "browser", "edit", "glob", "grep", "lsp", "mcp", "read", "repo_map", "sandbox", "spawn_agents", "task", "tasks", "todoread", "todowrite", "tool_search", "webfetch", "websearch", "write"]);
   for (const d of defs) {
     expect(d.description).toBeTruthy();
     expect(d.input_schema).toBeTruthy();
@@ -47,6 +47,60 @@ test("getAllToolDefinitions: chat is empty, build list is cached", async () => {
   const b = await tools.getAllToolDefinitions("build");
   expect(a.length).toBeGreaterThanOrEqual(8);
   expect(b).toBe(a); // cached reference
+});
+
+test("selectToolDefinitions: adaptive mode hides optional/MCP tools behind tool_search", () => {
+  const defs = tools.getToolDefinitions("build");
+  const all = tools.selectToolDefinitions(defs, { mode: "build", config: { toolSchemaMode: "all" } });
+  expect(all.map((d) => d.name)).toContain("browser");
+  expect(all.map((d) => d.name)).toContain("sandbox");
+
+  const search = tools.selectToolDefinitions(defs, { mode: "build", config: { toolSchemaMode: "search" } });
+  const names = search.map((d) => d.name);
+  expect(names).toContain("tool_search");
+  expect(names).not.toContain("browser");
+  expect(names).not.toContain("sandbox");
+  expect(names).not.toContain("lsp");
+
+  const loaded = tools.selectToolDefinitions(defs, {
+    mode: "build",
+    config: { toolSchemaMode: "search" },
+    loaded: new Set(["browser"]),
+  });
+  expect(loaded.map((d) => d.name)).toContain("browser");
+
+  const noSearch = defs.filter((d) => d.name !== "tool_search");
+  const guarded = tools.selectToolDefinitions(noSearch, { mode: "build", config: { toolSchemaMode: "search" } });
+  expect(guarded.map((d) => d.name)).toContain("browser");
+
+  const huge = defs.concat([{
+    name: "mcp__demo__search",
+    description: "x".repeat(3000),
+    input_schema: { type: "object", properties: {}, required: [] },
+  }]);
+  const auto = tools.selectToolDefinitions(huge, { mode: "build", config: { toolSchemaMode: "auto" } });
+  const autoNames = auto.map((d) => d.name);
+  expect(autoNames).toContain("tool_search");
+  expect(autoNames).not.toContain("mcp__demo__search");
+  expect(autoNames).not.toContain("browser");
+});
+
+test("searchToolDefs + tool_search: ranks matches and records loaded tools", async () => {
+  const defs = tools.getToolDefinitions("build");
+  expect(tools.searchToolDefs(defs, "browser", 3)[0].name).toBe("browser");
+  expect(tools.searchToolDefs(defs, "lsp diagnostics", 3)[0].name).toBe("lsp");
+
+  const session = { _loadedTools: new Set() };
+  const res = await tools.executeTool("tool_search", { query: "browser" }, "build", { parentSession: session });
+  expect(res.result).toContain("browser");
+  expect(session._loadedTools.has("browser")).toBe(true);
+
+  const scoped = {
+    _loadedTools: new Set(),
+    agent: { id: "custom", name: "Custom", mode: "subagent", tools: ["browser"] },
+  };
+  const hidden = await tools.executeTool("tool_search", { query: "sandbox" }, "build", { parentSession: scoped });
+  expect(hidden.result).not.toContain("Loaded");
 });
 
 test("read: returns numbered lines, honors offset/limit", async () => {

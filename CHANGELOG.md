@@ -29,6 +29,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and build output), extracts top-level symbols with lightweight per-language
   regexes, caches by mtime/size, and ranks files by an optional query so the
   agent can find the right files before reading them.
+- **Adaptive tool schema loading.** When the full tool schema exceeds 16k
+  characters, optional built-ins (`browser`, `sandbox`, `lsp`, `ask`, `tasks`,
+  `mcp`) and MCP server tools move behind `tool_search`; matching tools load
+  into the next turn. `toolSchemaMode` (`auto`/`search`/`all`) controls it.
 - **Worktree-isolated parallel coders.** `task` and `spawn_agents` accept
   `worktree: true`; each delegation runs on its own `loom/wt-*` branch under
   `.loom/worktrees`, and results include changed files plus a binary-safe patch

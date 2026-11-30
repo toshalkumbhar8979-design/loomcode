@@ -46,6 +46,9 @@ const DEFAULTS = {
   toolTimeoutMs: 180000,
   subagentTimeoutMs: 900000,
   maxParallelTools: 8,
+  // auto: hide optional/MCP tool schemas only when the full schema exceeds the
+  // budget; search: always hide them behind tool_search; all: never hide.
+  toolSchemaMode: 'auto',
   compactThreshold: 0.75,
   budgetLevel: 'auto', // free | cheap | best | auto (explicit picks)
   apiKeys: {},

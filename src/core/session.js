@@ -2,7 +2,7 @@ const crypto = require('crypto');
 const path = require('path');
 const { ProviderRouter } = require('../providers');
 const { getModelMeta } = require('../providers');
-const { getToolDefinitions, getAllToolDefinitions, executeTool } = require('../tools');
+const { getToolDefinitions, getAllToolDefinitions, selectToolDefinitions, executeTool } = require('../tools');
 const { agentToolAllowed, filterToolDefs } = require('./agents');
 const { loadConfig, saveConfig } = require('../config/settings');
 const { PermissionManager, normPathArg } = require('./permissions');
@@ -146,6 +146,7 @@ class Session {
     this.provider = new ProviderRouter();
     this.provider.init();
     this.messages = [];
+    this._loadedTools = new Set();
     this._toolResultCache = new Map();
     this.conversationId = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
     this.turnCount = 0;
@@ -352,6 +353,7 @@ ${this.mode === 'plan' ? `- For long outputs (links, large files), stream whatev
 ## Mode
 You are in ${this.mode === 'build' ? 'BUILD MODE (full agent)' : this.mode === 'plan' ? 'PLAN MODE (read-only analysis)' : 'CHAT MODE (conversation only)'}.
 ${this.mode === 'build' ? `- You have all tools available: read, write, edit, bash, glob, grep, repo_map, webfetch, and MCP tools.
+- If a capability is missing from your tool list (browser, sandbox, lsp, mcp, tasks, or an MCP server tool), call \`tool_search\` with a name or keywords; matching tools load on the next turn.
 - bash runs on the user's machine. Use Docker only when the user explicitly asks for the sandbox or isolation: the \`sandbox\` tool, or bash with sandbox:true — both execute via \`docker exec loom-sandbox sh -lc "<command>"\`. Never silently switch an ordinary command into Docker.
 - Inspect, edit, and verify the result yourself end-to-end.
 - When done, summarize in 1-2 sentences.` : ''}${this.mode === 'plan' ? `- Read-only tools only: read, glob, grep, repo_map, webfetch, todowrite. No MCP tools.
@@ -1191,7 +1193,7 @@ ${this.mode === 'build' ? `- You have all tools available: read, write, edit, ba
         // wildcard patterns and the last matching rule winning. ask'able
         // results flow through the TUI popup; doom_loop/external_directory
         // are checked separately where they apply.
-        const permKey = { read:'read', edit:'edit', write:'edit', glob:'glob', grep:'grep', repo_map:'read', bash:'bash',
+        const permKey = { read:'read', edit:'edit', write:'edit', glob:'glob', grep:'grep', repo_map:'read', tool_search:'read', bash:'bash',
                           sandbox:'bash', task:'task', spawn_agents:'task', skill:'skill', lsp:'lsp', question:'question', ask:'question', webfetch:'webfetch',
                           websearch:'websearch', browser:'browser', todoread:'read' }[tc.name]
                           || (tc.name.indexOf('mcp__') === 0 ? 'mcp' : undefined);
@@ -1317,7 +1319,14 @@ ${this.mode === 'build' ? `- You have all tools available: read, write, edit, ba
   async getResponse(callbacks, turnOptions = {}) {
     const tools = await getAllToolDefinitions(this.mode);
     // Agent-scoped turns (delegation) see only their agent's tool list.
-    const toolDefs = this.agent ? filterToolDefs(this.agent, tools) : tools;
+    const agentTools = this.agent ? filterToolDefs(this.agent, tools) : tools;
+    // Adaptive schema loading: when the full schema is large, optional and MCP
+    // tools move behind tool_search and return only after the model loads them.
+    const toolDefs = selectToolDefinitions(agentTools, {
+      mode: this.mode,
+      loaded: this._loadedTools,
+      config: this.config,
+    });
     // Track schema size for estimateTokens — many MCP tools can add tens of
     // thousands of tokens that a messages-only estimate ignores.
     this._toolSchemaChars = toolDefs && toolDefs.length ? JSON.stringify(toolDefs).length : 0;
@@ -1520,6 +1529,7 @@ ${this.mode === 'build' ? `- You have all tools available: read, write, edit, ba
 
   reset() {
     this.messages = [];
+    this._loadedTools.clear();
     this._toolResultCache.clear();
     this.turnCount = 0;
     this._currentTurnId = null;

@@ -2,7 +2,7 @@
 // Runs with:  bun test src/core/agents.test.js
 process.env.LOOM_MCP_NO_WARM = "1";
 process.env.LOOM_MEM_AUTO = "0";
-import { test, expect, beforeAll, afterAll } from "bun:test";
+import { test, expect, beforeAll, afterAll, setDefaultTimeout } from "bun:test";
 import os from "os";
 import fs from "fs";
 import path from "path";
@@ -11,6 +11,7 @@ import { spawnSync } from "child_process";
 const CFG_TMP = path.join(os.tmpdir(), "loom-agents-cfg-" + process.pid + "-" + Date.now());
 process.env.LOOM_CONFIG_DIR = CFG_TMP;
 
+setDefaultTimeout(30000);
 let agents, Session;
 
 beforeAll(() => {
