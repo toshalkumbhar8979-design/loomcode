@@ -50,6 +50,9 @@ const DEFAULTS = {
   // budget; search: always hide them behind tool_search; all: never hide.
   toolSchemaMode: 'auto',
   compactThreshold: 0.75,
+  // Warm a structured summary in the background at this fraction of the
+  // context window; 0/false disables it.
+  compactBackgroundThreshold: 0.6,
   budgetLevel: 'auto', // free | cheap | best | auto (explicit picks)
   apiKeys: {},
   customEndpoints: {},

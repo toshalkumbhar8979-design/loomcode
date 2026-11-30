@@ -33,6 +33,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   characters, optional built-ins (`browser`, `sandbox`, `lsp`, `ask`, `tasks`,
   `mcp`) and MCP server tools move behind `tool_search`; matching tools load
   into the next turn. `toolSchemaMode` (`auto`/`search`/`all`) controls it.
+- **Background structured compaction.** A summary warms in the background at
+  60% context and is applied at the next safe boundary, with canonical sections
+  for goal, state, files, decisions, commands/tests, errors, and next steps.
+  `compactBackgroundThreshold` controls the trigger (`0`/`false` disables it).
 - **Worktree-isolated parallel coders.** `task` and `spawn_agents` accept
   `worktree: true`; each delegation runs on its own `loom/wt-*` branch under
   `.loom/worktrees`, and results include changed files plus a binary-safe patch

@@ -26,6 +26,20 @@ const COMPACT_DEFAULT_THRESHOLD = 0.75;
 const COMPACT_KEEP_MESSAGES = 8;
 // Never compact conversations shorter than this.
 const COMPACT_MIN_MESSAGES = 6;
+// Start warming a structured summary here, before the blocking threshold.
+// The result is applied at the next safe boundary so a background summary can
+// never mutate history while a model/tool loop is reading it.
+const COMPACT_BACKGROUND_THRESHOLD = 0.6;
+const COMPACT_SUMMARY_LIMIT = 8000;
+const COMPACT_HEADINGS = [
+  '## Goal',
+  '## Current state',
+  '## Files',
+  '## Decisions',
+  '## Commands and tests',
+  '## Errors',
+  '## Next steps',
+];
 // Drive-to-completion: how many continuation nudges one turn may spend when
 // the model stops with todos still unfinished (the "stops between tasks"
 // failure). Capped so a model that refuses to update its todos cannot spin.
@@ -76,6 +90,33 @@ function looksUnfinished(text) {
   return /(?:\b(?:now|next|then|let me|i'?ll|going to|proceeding)\b[^.!?]*[.!]?\s*$)|[:…]$|\.\.\.\s*$/i.test(t);
 }
 
+// Keep only the canonical sections, in order, even if the model added a
+// preamble or reordered them. A plain summary is wrapped under Goal/Next steps
+// so the model still sees a predictable structure on the next turn.
+function structureCompactSummary(text) {
+  const raw = String(text || '').trim();
+  if (!raw) return null;
+  const hits = [];
+  for (const heading of COMPACT_HEADINGS) {
+    const idx = raw.toLowerCase().indexOf(heading.toLowerCase());
+    if (idx !== -1) hits.push({ heading, idx });
+  }
+  if (!hits.length) {
+    return ('## Goal\n' + raw + '\n\n## Next steps\n- Continue from the summary above.').slice(0, COMPACT_SUMMARY_LIMIT);
+  }
+  hits.sort((a, b) => a.idx - b.idx);
+  const sections = new Map();
+  for (let i = 0; i < hits.length; i++) {
+    const end = i + 1 < hits.length ? hits[i + 1].idx : raw.length;
+    sections.set(hits[i].heading, raw.slice(hits[i].idx, end).trim());
+  }
+  const out = COMPACT_HEADINGS
+    .filter(h => sections.has(h))
+    .map(h => sections.get(h))
+    .join('\n\n');
+  return out.slice(0, COMPACT_SUMMARY_LIMIT);
+}
+
 /**
  * @typedef {Object} SpeedStats
  * @property {number} _turnStart
@@ -97,6 +138,23 @@ function looksUnfinished(text) {
  * @property {string|null} [summary]
  * @property {number} [tokensBefore]
  * @property {number} [tokensAfter]
+ * @property {boolean} [background]
+ */
+
+/**
+ * @typedef {Object} CompactPlan
+ * @property {boolean} compacted
+ * @property {string} method
+ * @property {number} removed
+ * @property {string} [reason]
+ * @property {string|null} [summary]
+ * @property {number} [tokensBefore]
+ * @property {number} [tokensAfter]
+ * @property {boolean} [background]
+ * @property {Array<Object>} [source]
+ * @property {number} [headLength]
+ * @property {Array<Object>} [keep]
+ * @property {number} [before]
  */
 
 // Aborts surface as DOMException AbortError (anthropic fetch), APIUserAbortError
@@ -192,6 +250,11 @@ class Session {
     this.todos = [];
     this.compactCount = 0;
     this.lastCompact = null;
+    this._backgroundCompact = null;
+    this._pendingCompact = null;
+    this._lastCompactCallbacks = null;
+    this._turnActive = false;
+    this._compactEpoch = 0;
     // Let the TUI render before starting MCP discovery. The first warm-up can
     // launch npx and download packages, so starting it in the constructor can
     // make startup appear frozen before the renderer gets its first frame.
@@ -563,6 +626,9 @@ ${this.mode === 'build' ? `- You have all tools available: read, write, edit, ba
     // Restored/compacted sessions may carry a history whose first row isn't
     // a user message — Anthropic rejects that shape. Normalize once here.
     this._normalizeHistory();
+    // Apply any summary warmed after the previous turn before appending the new
+    // user row, so the model sees the compacted history on this call.
+    await this._flushPendingCompact(callbacks);
 
     // Skill auto-trigger: if the user's message mentions a skill keyword
     // (e.g. "slice", "gcode", "cad"), load the matched skill's instructions
@@ -603,6 +669,7 @@ ${this.mode === 'build' ? `- You have all tools available: read, write, edit, ba
     this._currentTurnId = turnId;
     this._forceToolChoice = null;
     this.addMessage({ role: 'user', content: text, turnId });
+    this._turnActive = true;
     const turnAgent = this.agent?.id || null;
     emit('turn:start', { text, agent: turnAgent });
     let resp;
@@ -616,6 +683,7 @@ ${this.mode === 'build' ? `- You have all tools available: read, write, edit, ba
       }
       this._currentTurnId = null;
       this._forceToolChoice = null;
+      this._turnActive = false;
     }
     // stop hook — fires when the whole turn ends (success, error, interrupt).
     try { await hooks.runHook('stop', { reason: resp?.type || 'end' }); } catch {}
@@ -628,6 +696,8 @@ ${this.mode === 'build' ? `- You have all tools available: read, write, edit, ba
       skills: this._activeSkill || [],
       agent: turnAgent,
     });
+    // Warm the next compaction while the user reads this reply.
+    this._scheduleBackgroundCompact(callbacks);
     return resp;
   }
 
@@ -771,6 +841,152 @@ ${this.mode === 'build' ? `- You have all tools available: read, write, edit, ba
     this.messages = this.messages.slice(start);
   }
 
+  shouldCompactBackground() {
+    if (this.messages.length < COMPACT_MIN_MESSAGES) return false;
+    const configured = this.config.compactBackgroundThreshold;
+    if (configured === false || configured === 0) return false;
+    const threshold = configured ?? COMPACT_BACKGROUND_THRESHOLD;
+    return this.estimateTokens() > this.getContextWindow() * threshold;
+  }
+
+  // Build a compaction plan without touching this.messages. The plan captures
+  // the exact source array so it can be applied later only if the history has
+  // not been reset or rewritten underneath it.
+  /**
+   * @param {Array<Object>} messages
+   * @param {{ allowTruncate?: boolean }} [opts]
+   * @returns {Promise<CompactPlan|null>}
+   */
+  async _buildCompactPlan(messages, opts = {}) {
+    const list = Array.isArray(messages) ? messages : this.messages;
+    if (list.length <= COMPACT_KEEP_MESSAGES + 2) {
+      return { compacted: false, reason: 'conversation too short', removed: 0, method: 'none' };
+    }
+    const keep = list.slice(-COMPACT_KEEP_MESSAGES);
+    const head = list.slice(0, -COMPACT_KEEP_MESSAGES);
+    const before = this.estimateTokens();
+    let summary = null;
+    const provider = this.provider.active && this.provider.providers[this.provider.active.name];
+    if (provider) {
+      try {
+        const providerName = this.provider.active?.name;
+        if (providerName) await require('../auth').ensureFreshAuth(providerName);
+        const model = this.config.model?.[this.provider.active?.name];
+        const resp = await provider.chat(
+          head.concat([{
+            role: 'user',
+            content: 'Summarize the conversation so far between the user and an AI coding agent (Loom). ' +
+              'Keep it factual and dense. Return ONLY Markdown with these sections in this exact order:\n' +
+              COMPACT_HEADINGS.map(h => h + '\n- ...').join('\n') +
+              '\nPreserve the task, every file path mentioned, decisions, commands/tests, errors, and unfinished steps. ' +
+              'Do not add anything beyond the summary.',
+          }]),
+          { model, maxTokens: 1500, temperature: 0.2, tools: [], system: 'You are a conversation summarizer. Output only the structured summary.' }
+        );
+        summary = structureCompactSummary(resp?.content || '');
+      } catch {
+        summary = null;
+      }
+    }
+    if (!summary && opts.allowTruncate === false) return null;
+    return {
+      compacted: true,
+      source: list,
+      headLength: head.length,
+      removed: head.length,
+      keep,
+      summary,
+      before,
+      method: summary ? 'summary' : 'truncate',
+    };
+  }
+
+  // Apply a plan to the live history. Any messages appended after the plan was
+  // built are preserved after the kept tail. Returns null if the source history
+  // no longer matches (reset, undo, or another compaction won the race).
+  /**
+   * @param {CompactPlan} plan
+   * @param {Object} [callbacks]
+   * @returns {CompactResult|null}
+   */
+  _applyCompactPlan(plan, callbacks = {}) {
+    if (!plan || !plan.compacted) return plan;
+    if (plan.source) {
+      if (this.messages.length < plan.source.length) return null;
+      for (let i = 0; i < plan.source.length; i++) {
+        if (this.messages[i] !== plan.source[i]) return null;
+      }
+    }
+    const extra = plan.source ? this.messages.slice(plan.source.length) : [];
+    const removed = plan.headLength ?? plan.removed;
+    const row = plan.summary
+      ? { role: 'user', content: '[Compacted — earlier conversation summarized. Ask for details if you need specifics.]\n\n' + plan.summary }
+      : { role: 'user', content: `[Compacted — ${removed} earlier messages truncated. Ask for details if you need specifics.]` };
+    this.messages = [row, ...(plan.keep || []), ...extra];
+    this._normalizeHistory();
+    this._toolResultCache.clear();
+    this.compactCount = (this.compactCount || 0) + 1;
+    this.lastCompact = { at: Date.now(), method: plan.method, removed, background: !!plan.background };
+    const result = {
+      compacted: true,
+      method: plan.method,
+      removed,
+      summary: plan.summary ?? null,
+      tokensBefore: plan.before ?? this.estimateTokens(),
+      tokensAfter: this.estimateTokens(),
+      background: !!plan.background,
+    };
+    if (callbacks.onCompact) callbacks.onCompact(result);
+    return result;
+  }
+
+  // Warm a structured summary after a turn, while the user is reading the
+  // reply. It is applied immediately if idle, or at the start of the next turn
+  // if a turn is already active. Never background-truncates: without a provider
+  // the synchronous compact path remains the fallback.
+  _scheduleBackgroundCompact(callbacks = {}) {
+    if (this._backgroundCompact || this._pendingCompact) return null;
+    if (!this.shouldCompactBackground()) return null;
+    const provider = this.provider.active && this.provider.providers[this.provider.active.name];
+    if (!provider) return null;
+    const epoch = this._compactEpoch;
+    const snapshot = this.messages.slice();
+    this._lastCompactCallbacks = callbacks;
+    const task = this._buildCompactPlan(snapshot, { allowTruncate: false })
+      .then(plan => {
+        if (!plan || !plan.compacted || epoch !== this._compactEpoch) return null;
+        plan.background = true;
+        this._pendingCompact = plan;
+        if (!this._turnActive) {
+          const pending = this._pendingCompact;
+          this._pendingCompact = null;
+          const result = this._applyCompactPlan(pending, {});
+          if (result && this._lastCompactCallbacks?.onAutoCompact) {
+            this._lastCompactCallbacks.onAutoCompact(result);
+          }
+        }
+        return plan;
+      })
+      .catch(() => null)
+      .finally(() => {
+        if (this._backgroundCompact === task) this._backgroundCompact = null;
+      });
+    this._backgroundCompact = task;
+    return task;
+  }
+
+  async _flushPendingCompact(callbacks = {}) {
+    if (this._backgroundCompact) {
+      try { await this._backgroundCompact; } catch {}
+    }
+    if (!this._pendingCompact) return null;
+    const pending = this._pendingCompact;
+    this._pendingCompact = null;
+    const result = this._applyCompactPlan(pending, {});
+    if (result && callbacks.onAutoCompact) callbacks.onAutoCompact(result);
+    return result;
+  }
+
   // Real compaction: summarize the older messages with the model and keep the
   // most recent COMPACT_KEEP_MESSAGES verbatim. Falls back to truncation when
   // no provider/key is available or the summary call fails. The summary is
@@ -783,62 +999,14 @@ ${this.mode === 'build' ? `- You have all tools available: read, write, edit, ba
    * @returns {Promise<CompactResult>}
    */
   async compact(callbacks = {}) {
-    if (this.messages.length <= COMPACT_KEEP_MESSAGES + 2) {
-      return { compacted: false, reason: 'conversation too short', removed: 0, method: 'none' };
-    }
-    const keep = this.messages.slice(-COMPACT_KEEP_MESSAGES);
-    const head = this.messages.slice(0, -COMPACT_KEEP_MESSAGES);
-    const before = this.estimateTokens();
-
-    let summary = null;
-    const provider = this.provider.active && this.provider.providers[this.provider.active.name];
-    if (provider) {
-      try {
-        const providerName = this.provider.active?.name;
-        if (providerName) await require('../auth').ensureFreshAuth(providerName);
-        const model = this.config.model?.[this.provider.active?.name];
-        const resp = await provider.chat(
-          head.concat([{
-            role: 'user',
-            content: 'Summarize the conversation so far between the user and an AI coding agent (Loom). ' +
-              'Keep it factual and dense. Preserve: the task being worked on, every file path mentioned, ' +
-              'all decisions made, any errors/tests, and unfinished steps. Use bullet points. ' +
-              'End with a "## Next steps" section listing exactly what remains. Do not add anything beyond the summary.',
-          }]),
-          { model, maxTokens: 1500, temperature: 0.2, tools: [], system: 'You are a conversation summarizer. Output only the summary.' }
-        );
-        summary = resp?.content || null;
-      } catch {
-        summary = null;
-      }
-    }
-
-    if (summary) {
-      this.messages = [
-        { role: 'user', content: '[Compacted — earlier conversation summarized. Ask for details if you need specifics.]\n\n' + summary.slice(0, 8000) },
-        ...keep,
-      ];
-      this._normalizeHistory();
-      this._toolResultCache.clear();
-      this.compactCount = (this.compactCount || 0) + 1;
-      this.lastCompact = { at: Date.now(), method: 'summary', removed: head.length };
-      const result = { compacted: true, method: 'summary', removed: head.length, summary, tokensBefore: before, tokensAfter: this.estimateTokens() };
-      if (callbacks.onCompact) callbacks.onCompact(result);
-      return result;
-    }
-
-    // Fallback: drop the oldest messages, keep the recent tail verbatim.
-    this.messages = [
-      { role: 'user', content: `[Compacted — ${head.length} earlier messages truncated. Ask for details if you need specifics.]` },
-      ...keep,
-    ];
-    this._normalizeHistory();
-    this._toolResultCache.clear();
-    this.compactCount = (this.compactCount || 0) + 1;
-    this.lastCompact = { at: Date.now(), method: 'truncate', removed: head.length };
-    const result = { compacted: true, method: 'truncate', removed: head.length, summary: null, tokensBefore: before, tokensAfter: this.estimateTokens() };
-    if (callbacks.onCompact) callbacks.onCompact(result);
-    return result;
+    this._compactEpoch++;
+    this._pendingCompact = null;
+    const plan = await this._buildCompactPlan(this.messages, { allowTruncate: true });
+    if (!plan) return { compacted: false, reason: 'conversation too short', removed: 0, method: 'none' };
+    if (!plan.compacted) return plan;
+    return this._applyCompactPlan(plan, callbacks) || {
+      compacted: false, reason: 'history changed during compaction', removed: 0, method: 'none',
+    };
   }
 
   async runTurn(callbacks = {}) {
@@ -1543,6 +1711,11 @@ ${this.mode === 'build' ? `- You have all tools available: read, write, edit, ba
     this.todos = [];
     this.compactCount = 0;
     this.lastCompact = null;
+    this._compactEpoch++;
+    this._backgroundCompact = null;
+    this._pendingCompact = null;
+    this._lastCompactCallbacks = null;
+    this._turnActive = false;
     this.conversationId = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
     this.speedStats = null;
   }

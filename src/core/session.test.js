@@ -786,6 +786,68 @@ test("compact: summary is stored as a USER-role row (survives openai-compat)", a
   expect(s.messages.length).toBeGreaterThan(1);
 });
 
+test("compact: structured sections are normalized into canonical order", async () => {
+  const s = freshSession();
+  for (let i = 0; i < 12; i++) {
+    s.addMessage({ role: "user", content: "Question " + i });
+    s.addMessage({ role: "assistant", content: "Answer " + i });
+  }
+  s.provider.active = { name: "mock" };
+  s.provider.providers["mock"] = {
+    chat: async () => ({ content: "Preamble\n## Next steps\n- ship it\n## Goal\n- build it\n" }),
+  };
+  const res = await s.compact();
+  expect(res.method).toBe("summary");
+  expect(res.summary).toContain("## Goal");
+  expect(res.summary).toContain("## Next steps");
+  expect(res.summary.indexOf("## Goal")).toBeLessThan(res.summary.indexOf("## Next steps"));
+  expect(res.summary).not.toContain("Preamble");
+});
+
+test("compact: background summary applies immediately when idle", async () => {
+  const s = freshSession();
+  for (let i = 0; i < 12; i++) {
+    s.addMessage({ role: "user", content: "Question " + i });
+    s.addMessage({ role: "assistant", content: "Answer " + i });
+  }
+  s.config.compactBackgroundThreshold = 0.000001;
+  s.provider.active = { name: "mock" };
+  s.provider.providers["mock"] = {
+    chat: async () => ({ content: "## Goal\n- build it\n## Next steps\n- test it" }),
+  };
+  let reported = null;
+  const task = s._scheduleBackgroundCompact({ onAutoCompact: (r) => { reported = r; } });
+  expect(task).toBeTruthy();
+  await task;
+  expect(s.lastCompact?.background).toBe(true);
+  expect(s.messages[0].content).toContain("## Goal");
+  expect(reported?.background).toBe(true);
+  expect(s._pendingCompact).toBeNull();
+});
+
+test("compact: background summary waits for an active turn", async () => {
+  const s = freshSession();
+  for (let i = 0; i < 12; i++) {
+    s.addMessage({ role: "user", content: "Question " + i });
+    s.addMessage({ role: "assistant", content: "Answer " + i });
+  }
+  s.config.compactBackgroundThreshold = 0.000001;
+  s.provider.active = { name: "mock" };
+  s.provider.providers["mock"] = {
+    chat: async () => ({ content: "## Goal\n- build it\n## Next steps\n- test it" }),
+  };
+  s._turnActive = true;
+  const task = s._scheduleBackgroundCompact({});
+  await task;
+  expect(s.lastCompact).toBeNull();
+  expect(s._pendingCompact).toBeTruthy();
+  let reported = null;
+  const res = await s._flushPendingCompact({ onAutoCompact: (r) => { reported = r; } });
+  expect(res?.compacted).toBe(true);
+  expect(reported?.background).toBe(true);
+  expect(s._pendingCompact).toBeNull();
+});
+
 test("contextEstimate: tokens/window/pct reflect the live conversation", () => {
   const s = freshSession();
   s.systemPrompt = "";

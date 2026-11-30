@@ -30,6 +30,7 @@ An AI-powered coding agent for the terminal with multi-provider support and a fu
 - MCP (Model Context Protocol) server integration — MCP tools are permission-gated (`mcp` rule, default ask)
 - Drag-to-copy selections, paste support
 - Session memory, /undo, /redo, /compact, /reset, /fork
+- Background structured compaction: summaries warm at 60% context and apply at the next safe boundary, preserving goal, state, files, decisions, tests, errors, and next steps
 - One-shot print mode: `loom -p "query"`
 - Editor integration via the Agent Client Protocol (ACP): `loom acp` (JSON-RPC over stdio) so Zed, JetBrains, and Neovim plugins can drive Loom as their coding agent
 - OpenCode-style agent harness: main orchestrator agent delegates to specialist subagents (`research`, `coder`, `reviewer`, `tester`, `web`, `explore`, `scout`) via the `task` tool, and a drive-to-completion loop keeps working while todos are still open
@@ -458,6 +459,10 @@ Config is stored at `~/.loom/config.json` (permissions: 0600). Includes:
 - `toolSchemaMode` — `auto` (default) hides optional/MCP schemas only when the
   full schema exceeds the budget; `search` always hides them behind
   `tool_search`; `all` always sends every schema
+- `compactThreshold` — auto-compact at this fraction of the context window
+  (default `0.75`)
+- `compactBackgroundThreshold` — warm a structured summary in the background at
+  this fraction (default `0.6`; `0`/`false` disables it)
 - `permission` — OpenCode-style permission tree (see below)
 - `permissionRules` — rules saved from the permission popup ("Always allow"/"Never")
 - `formatter`, `lsp` — opt-in post-edit formatting and LSP diagnostics (both
