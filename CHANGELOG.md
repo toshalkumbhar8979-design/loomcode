@@ -4,7 +4,7 @@ All notable changes to **Loom Code** are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.7.6] - 2026-11-25
+## [1.8.0] - 2026-12-01
 
 ### Added
 - **OpenCode-style `loom auth login` flow.** The CLI now uses Clack prompts
@@ -62,13 +62,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and the CLI prints how to start using it immediately.
 
 ### Fixed
+- **Piped API keys are masked.** Non-interactive `loom auth login` input no
+  longer echoes the key to the terminal or CI logs.
+
+## [1.7.6] - 2026-11-24
+
+### Fixed
 - **`loom auth login` from the npm launcher now opens the sign-in list.** The
   Bun entry point only routed `acp`/`graph` to the CLI, so `loom auth ...` fell
   through to the fullscreen TUI and never showed the provider list. `auth` and
   `add` now run through the CLI; the provider/method pickers also accept 1-9
   and fall back to a numbered list when raw-terminal keys are unavailable.
-- **Piped API keys are masked.** Non-interactive `loom auth login` input no
-  longer echoes the key to the terminal or CI logs.
 
 ## [1.7.5] - 2026-11-24
 
