@@ -13,9 +13,10 @@ const MAX_BUF = 2 * 1024 * 1024;
 /**
  * Start a command in the background.
  * @param {string} command
+ * @param {{cwd?: string}} [opts]
  * @returns {{ id: string }|{ error: string }} or { error } on spawn failure
  */
-function startBackgroundTask(command) {
+function startBackgroundTask(command, opts = {}) {
   const id = 'bt-' + (++seq) + '-' + Date.now().toString(36);
   /** @type {{id:string,command:string,status:string,startedAt:number,endedAt:number|null,exitCode:number|null,output:string,truncated:boolean,_child:any}} */
   const entry = {
@@ -31,7 +32,7 @@ function startBackgroundTask(command) {
   };
   let child;
   try {
-    child = spawn(entry.command, { shell: true, windowsHide: true, detached: process.platform !== 'win32' });
+    child = spawn(entry.command, { shell: true, windowsHide: true, detached: process.platform !== 'win32', cwd: opts.cwd || undefined });
   } catch (e) {
     return { error: e.message };
   }

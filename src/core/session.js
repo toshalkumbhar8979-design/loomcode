@@ -142,6 +142,7 @@ function isContextOverflowError(err) {
 class Session {
   constructor() {
     this.config = loadConfig();
+    this.cwd = process.cwd();
     this.provider = new ProviderRouter();
     this.provider.init();
     this.messages = [];
@@ -292,7 +293,7 @@ class Session {
 
   buildSystemPrompt() {
     const os = require('os');
-    const cwd = process.cwd();
+    const cwd = this.cwd || process.cwd();
     const memory = this.loadMemory();
     const plat = require('./platform').detect();
     const shell = plat.platform === 'win32'
@@ -319,7 +320,9 @@ ${this.loadSkills()}
 ## Behavior
 - Decide before acting: if the answer needs no external data, reply directly with ZERO tool calls. Simple or conversational questions are answered in one message, nothing runs.
 ${hasTools ? `- When tools ARE needed, act first and batch independent calls (e.g., read a file, grep a symbol, glob files at once). Never call tools speculatively or one at a time when they can be batched.
+- In an unfamiliar repo, call \`repo_map\` first (optionally with a query) to find the relevant files and symbols before reading them.
 - Delegate independent work: use \`spawn_agents\` to run 2+ subagents concurrently (one explore per area, coder per module, reviewer/tester per change) or \`task\` for a single delegation. Give each a complete, self-contained brief and synthesize their reports.
+- For parallel coders that edit files, set \`worktree: true\` on each \`spawn_agents\` task (or \`task\`) so they run on isolated branches and cannot collide. Review each returned patch and apply it with \`git apply --3way <patchPath>\`; never hand-copy edits from a worktree.
 - Never call a time/date tool or a sequential-thinking tool — today's date is already in Environment, and you never need to "think" via a tool.
 - Extended thinking is ON when your model supports it: reason BEFORE you act and re-evaluate AFTER every tool result. For complex or multi-step tasks, think hard at each stage (plan → act → check) instead of rushing to the answer — this is what separates a good result from a guessed one.
 ` : ''}- Be terse in the final reply: say what changed and nothing else.
@@ -348,10 +351,10 @@ ${this.mode === 'plan' ? `- For long outputs (links, large files), stream whatev
 ` : ''}
 ## Mode
 You are in ${this.mode === 'build' ? 'BUILD MODE (full agent)' : this.mode === 'plan' ? 'PLAN MODE (read-only analysis)' : 'CHAT MODE (conversation only)'}.
-${this.mode === 'build' ? `- You have all tools available: read, write, edit, bash, glob, grep, webfetch, and MCP tools.
+${this.mode === 'build' ? `- You have all tools available: read, write, edit, bash, glob, grep, repo_map, webfetch, and MCP tools.
 - bash runs on the user's machine. Use Docker only when the user explicitly asks for the sandbox or isolation: the \`sandbox\` tool, or bash with sandbox:true — both execute via \`docker exec loom-sandbox sh -lc "<command>"\`. Never silently switch an ordinary command into Docker.
 - Inspect, edit, and verify the result yourself end-to-end.
-- When done, summarize in 1-2 sentences.` : ''}${this.mode === 'plan' ? `- Read-only tools only: read, glob, grep, webfetch, todowrite. No MCP tools.
+- When done, summarize in 1-2 sentences.` : ''}${this.mode === 'plan' ? `- Read-only tools only: read, glob, grep, repo_map, webfetch, todowrite. No MCP tools.
 - Investigate thoroughly, then output a "## Plan" with ordered steps (exact file path + what changes each step makes). No narration.` : ''}${this.mode === 'chat' ? `- No tools available; answer conversationally.
 - If the user wants code changes, tell them to switch to Build mode (Tab or /build) and resend.` : ''}${this.config.outputStyle ? `\n\n## Output style\n${this.config.outputStyle}` : ''}`;
   }
@@ -389,7 +392,7 @@ ${this.mode === 'build' ? `- You have all tools available: read, write, edit, ba
     try {
       const fs = require('fs');
       const path = require('path');
-      const p = path.join(process.cwd(), 'LOOM.md');
+      const p = path.join(this.cwd || process.cwd(), 'LOOM.md');
       if (fs.existsSync(p)) return p;
       fs.writeFileSync(p, MEMORY_TEMPLATE);
       return p;
@@ -403,7 +406,7 @@ ${this.mode === 'build' ? `- You have all tools available: read, write, edit, ba
     // then project LOOM.md / .loom/LOOM.md, plus CLAUDE.md compatibility.
     const fs = require('fs');
     const path = require('path');
-    const cwd = process.cwd();
+    const cwd = this.cwd || process.cwd();
     let memory = '';
     try { memory = require('./memory').loadMemory(); } catch {}
     for (const p of [path.join(cwd, '.claude', 'CLAUDE.md')]) {
@@ -472,18 +475,19 @@ ${this.mode === 'build' ? `- You have all tools available: read, write, edit, ba
 
   _toolResultKey(tc) {
     const input = tc && tc.input ? tc.input : {};
+    const base = this.cwd || process.cwd();
     if (tc.name === 'read') {
-      const filePath = path.resolve(String(input.filePath || ''));
+      const filePath = path.resolve(base, String(input.filePath || ''));
       const keyPath = process.platform === 'win32' ? filePath.toLowerCase() : filePath;
       return 'read:' + JSON.stringify([keyPath, Number(input.offset) || 0, Number(input.limit) || 0]);
     }
     if (tc.name === 'grep') {
-      const dir = path.resolve(String(input.path || process.cwd()));
+      const dir = input.path ? path.resolve(base, String(input.path)) : base;
       const keyDir = process.platform === 'win32' ? dir.toLowerCase() : dir;
       return 'grep:' + JSON.stringify([String(input.pattern || ''), keyDir, String(input.include || '**/*')]);
     }
     if (tc.name === 'glob') {
-      const dir = path.resolve(String(input.path || process.cwd()));
+      const dir = input.path ? path.resolve(base, String(input.path)) : base;
       const keyDir = process.platform === 'win32' ? dir.toLowerCase() : dir;
       return 'glob:' + JSON.stringify([String(input.pattern || ''), keyDir]);
     }
@@ -1187,7 +1191,7 @@ ${this.mode === 'build' ? `- You have all tools available: read, write, edit, ba
         // wildcard patterns and the last matching rule winning. ask'able
         // results flow through the TUI popup; doom_loop/external_directory
         // are checked separately where they apply.
-        const permKey = { read:'read', edit:'edit', write:'edit', glob:'glob', grep:'grep', bash:'bash',
+        const permKey = { read:'read', edit:'edit', write:'edit', glob:'glob', grep:'grep', repo_map:'read', bash:'bash',
                           sandbox:'bash', task:'task', spawn_agents:'task', skill:'skill', lsp:'lsp', question:'question', ask:'question', webfetch:'webfetch',
                           websearch:'websearch', browser:'browser', todoread:'read' }[tc.name]
                           || (tc.name.indexOf('mcp__') === 0 ? 'mcp' : undefined);
@@ -1209,7 +1213,7 @@ ${this.mode === 'build' ? `- You have all tools available: read, write, edit, ba
           // every subsequent call).
           let gateKey = permKey;
           if (action === 'allow' && (permKey === 'read' || permKey === 'edit' || permKey === 'glob' || permKey === 'grep') && /[/\\]/.test(arg)) {
-            const ext = this.permissions.checkExternal(normPathArg(arg, process.cwd()));
+            const ext = this.permissions.checkExternal(normPathArg(arg, this.cwd || process.cwd()));
             if (ext !== 'allow') { action = ext; gateKey = 'external_directory'; }
           }
           if (action === 'deny') {
@@ -1262,6 +1266,7 @@ ${this.mode === 'build' ? `- You have all tools available: read, write, edit, ba
         } catch {}
         const outcome = await executeTool(tc.name, input, this.mode, {
           parentSession: this,
+          cwd: this.cwd || process.cwd(),
           signal: this.abortController ? this.abortController.signal : null,
           toolTimeoutMs: this.config.toolTimeoutMs,
           subagentTimeoutMs: this.config.subagentTimeoutMs,

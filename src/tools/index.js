@@ -6,9 +6,15 @@ const { glob: globLib } = require('glob');
 const { commandRiskLabel } = require('../core/permissions');
 const { loadConfig } = require('../config/settings');
 const { withDeadline } = require('../core/deadline');
+const { buildRepoMap } = require('../core/repo-map');
 const dnsPromises = require('dns').promises;
 
-const cwd = process.cwd();
+const defaultCwd = process.cwd();
+
+function toolCwd(ctx) {
+  const dir = ctx && ctx.cwd;
+  return dir ? path.resolve(String(dir)) : defaultCwd;
+}
 
 function globIgnore(full) {
   const abs = full.startsWith('/') || /^[a-zA-Z]:/.test(full);
@@ -712,7 +718,7 @@ const MODES = ['build', 'plan', 'chat'];
 // Tools that never mutate the filesystem/state — safe to expose in plan mode.
 // task delegates to a read-only-or-not subagent, so from the CALLER's side it
 // is safe in plan mode (the subagent's own tool list gates what it may do).
-const READ_ONLY_TOOLS = ['read', 'glob', 'grep', 'webfetch', 'websearch', 'todowrite', 'todoread', 'task', 'spawn_agents'];
+const READ_ONLY_TOOLS = ['read', 'glob', 'grep', 'repo_map', 'webfetch', 'websearch', 'todowrite', 'todoread', 'task', 'spawn_agents'];
 
 // Optional path sandbox: when config.sandbox.paths is set, filesystem tools
 // only operate inside those roots (defense in depth on top of permissions).
@@ -736,6 +742,25 @@ function sandboxDenied(toolName, absPath) {
   return `Blocked by sandbox: ${toolName} on ${absPath} is outside config sandbox.paths (${sandboxRoots().join(', ')})`;
 }
 
+/**
+ * @param {{path: string, branch: string, patch: string, patchPath: string, files: Array<string>, error?: string}} wt
+ * @param {number} patchCap
+ * @returns {string}
+ */
+function formatWorktreeResult(wt, patchCap) {
+  const lines = ['', '[isolated worktree ' + wt.branch + ']'];
+  lines.push('Changed files: ' + (wt.files.length ? wt.files.join(', ') : 'none'));
+  if (wt.patchPath) lines.push('Patch: ' + wt.patchPath + ' (apply with: git apply --3way ' + wt.patchPath + ')');
+  if (wt.error) lines.push('Worktree warning: ' + wt.error);
+  if (wt.patch) {
+    const patch = wt.patch.length > patchCap
+      ? wt.patch.slice(0, patchCap) + '\n... (patch truncated; use the patch file above)'
+      : wt.patch;
+    lines.push('', patch);
+  }
+  return lines.join('\n');
+}
+
 const TOOLS = {
   read: {
     name: 'read',
@@ -745,8 +770,8 @@ const TOOLS = {
       offset: { type: 'number', required: false, description: 'Line number to start reading from' },
       limit: { type: 'number', required: false, description: 'Max lines to read' },
     },
-    async execute(params) {
-      const filePath = path.resolve(params.filePath);
+    async execute(params, ctx) {
+      const filePath = path.resolve(toolCwd(ctx), params.filePath);
       if (!pathAllowed(filePath)) return { error: sandboxDenied('read', filePath) };
       if (!fsSync.existsSync(filePath)) return { error: `File not found: ${filePath}` };
       // Binary detection: a NUL byte in the first 8 KB means this isn't text —
@@ -791,8 +816,8 @@ const TOOLS = {
       filePath: { type: 'string', required: true, description: 'Absolute path to the file' },
       content: { type: 'string', required: true, description: 'Content to write' },
     },
-    async execute(params) {
-      const dest = path.resolve(params.filePath);
+    async execute(params, ctx) {
+      const dest = path.resolve(toolCwd(ctx), params.filePath);
       if (!pathAllowed(dest)) return { error: sandboxDenied('write', dest) };
       const dir = path.dirname(dest);
       if (!fsSync.existsSync(dir)) fsSync.mkdirSync(dir, { recursive: true });
@@ -814,8 +839,8 @@ const TOOLS = {
       replaceAll: { type: 'boolean', required: false, description: 'Replace all occurrences of oldString (default false)' },
       dryRun: { type: 'boolean', required: false, description: 'Preview the edit without writing' },
     },
-    async execute(params) {
-      const filePath = path.resolve(params.filePath);
+    async execute(params, ctx) {
+      const filePath = path.resolve(toolCwd(ctx), params.filePath);
       if (!pathAllowed(filePath)) return { error: sandboxDenied('edit', filePath) };
       if (!fsSync.existsSync(filePath)) return { error: `File not found: ${filePath}` };
       let content = await fs.readFile(filePath, 'utf8');
@@ -889,7 +914,7 @@ const TOOLS = {
         if (risk) return { error: `Blocked by safety filter: ${risk}. Approve it via the permission prompt to run it anyway.` };
         const stream = ctx && typeof ctx.stream === 'function' ? ctx.stream : null;
         const res = await sandbox.runInSandbox(params.command, {
-          workdir: params.workdir || cwd,
+          workdir: params.workdir || toolCwd(ctx),
           timeoutMs: typeof params.timeoutMs === 'number' && params.timeoutMs > 0 ? Math.min(params.timeoutMs, 600000) : 120000,
           onChunk: stream ? (text, which) => stream(text, which) : undefined,
         });
@@ -905,10 +930,11 @@ const TOOLS = {
       // Background mode: fire-and-forget via the task registry.
       if (params.background) {
         const bt = require('../core/background-tasks');
-        if (!pathAllowed(params.workdir || cwd)) return { error: sandboxDenied('bash', params.workdir || cwd) };
+        const dir = params.workdir || toolCwd(ctx);
+        if (!pathAllowed(dir)) return { error: sandboxDenied('bash', dir) };
         const risk = params._approved ? null : commandRiskLabel(params.command);
         if (risk) return { error: `Blocked by safety filter: ${risk}. Approve it via the permission prompt to run it anyway.` };
-        const res = /** @type {{id:string}|{error:string}} */ (bt.startBackgroundTask(hostCommand));
+        const res = /** @type {{id:string}|{error:string}} */ (bt.startBackgroundTask(hostCommand, { cwd: dir }));
         if ('error' in res) return { error: res.error };
         return `Started background task ${res.id}. Keep working; check output with /tasks (or bash background:false re-run).`;
       }
@@ -920,7 +946,7 @@ const TOOLS = {
       if (stream && process.env.LOOM_PTY !== '0') {
         const pty = require('../core/pty');
         if (pty.available()) {
-          const dir = params.workdir || cwd;
+          const dir = params.workdir || toolCwd(ctx);
           if (!pathAllowed(dir)) return { error: sandboxDenied('bash', dir) };
           const risk = params._approved ? null : commandRiskLabel(params.command);
           if (risk) return { error: `Blocked by safety filter: ${risk}. Approve it via the permission prompt to run it anyway.` };
@@ -942,7 +968,7 @@ const TOOLS = {
         }
       }
       return new Promise((resolve) => {
-        const dir = params.workdir || cwd;
+        const dir = params.workdir || toolCwd(ctx);
         if (!pathAllowed(dir)) { resolve({ error: sandboxDenied('bash', dir) }); return; }
         const risk = params._approved ? null : commandRiskLabel(params.command);
         if (risk) {
@@ -1063,7 +1089,7 @@ const TOOLS = {
       if (risk) return { error: `Blocked by safety filter: ${risk}. Approve it via the permission prompt to run it anyway.` };
       const stream = ctx && typeof ctx.stream === 'function' ? ctx.stream : null;
       const res = await sandbox.runInSandbox(params.command, {
-        workdir: params.workdir || cwd,
+        workdir: params.workdir || toolCwd(ctx),
         timeoutMs: typeof params.timeoutMs === 'number' && params.timeoutMs > 0 ? params.timeoutMs : undefined,
         onChunk: stream ? (text, which) => stream(text, which) : undefined,
       });
@@ -1082,7 +1108,8 @@ const TOOLS = {
       include: { type: 'string', required: false, description: 'File pattern to include' },
     },
     async execute(params, ctx) {
-      const dir = (params.path || cwd).replace(/\\/g, '/');
+      const base = toolCwd(ctx).replace(/\\/g, '/');
+      const dir = (params.path ? path.resolve(base, String(params.path)) : base).replace(/\\/g, '/');
       const include = (params.include || '**/*').replace(/\\/g, '/');
       const full = include.startsWith('/') || /^[a-zA-Z]:/.test(include)
         ? include
@@ -1158,7 +1185,8 @@ const TOOLS = {
       path: { type: 'string', required: false, description: 'Directory to search in' },
     },
     async execute(params, ctx) {
-      const dir = (params.path || cwd).replace(/\\/g, '/');
+      const base = toolCwd(ctx).replace(/\\/g, '/');
+      const dir = (params.path ? path.resolve(base, String(params.path)) : base).replace(/\\/g, '/');
       const pattern = params.pattern.replace(/\\/g, '/');
       const full = pattern.startsWith('/') || /^[a-zA-Z]:/.test(pattern)
         ? pattern
@@ -1197,6 +1225,34 @@ const TOOLS = {
       }
       const files = globLib.sync(full, { nodir: true, ignore: globIgnore(full) });
       return finish(files.slice(0, 100).join('\n') || 'No files found');
+    }
+  },
+  repo_map: {
+    name: 'repo_map',
+    description: 'Map a repository\'s source files and top-level symbols. Use this first in an unfamiliar repo to find the right files without reading them one by one. An optional query ranks files whose path or symbols match.',
+    parameters: {
+      path: { type: 'string', required: false, description: 'Directory to map (defaults to the current working directory)' },
+      query: { type: 'string', required: false, description: 'Words to rank files by, e.g. "auth token" or a symbol name' },
+      maxFiles: { type: 'number', required: false, description: 'Max files to show (default 60, max 200)' },
+      maxSymbols: { type: 'number', required: false, description: 'Max symbols per file (default 10, max 30)' },
+    },
+    async execute(params, ctx) {
+      const dir = path.resolve(toolCwd(ctx), params.path || '');
+      if (!pathAllowed(dir)) return { error: sandboxDenied('repo_map', dir) };
+      try {
+        if (!fsSync.statSync(dir).isDirectory()) return { error: `Not a directory: ${dir}` };
+      } catch {
+        return { error: `Directory not found: ${dir}` };
+      }
+      try {
+        return buildRepoMap(dir, {
+          query: params.query ? String(params.query) : undefined,
+          maxFiles: params.maxFiles,
+          maxSymbols: params.maxSymbols,
+        });
+      } catch (e) {
+        return { error: 'repo_map failed: ' + (e && e.message ? e.message : String(e)) };
+      }
     }
   },
   webfetch: {
@@ -1425,12 +1481,13 @@ const TOOLS = {
   },
   task: {
     name: 'task',
-    description: 'Delegate a self-contained subtask to a subagent that runs fully autonomously and returns its final answer. Use when a piece of work can run independently (parallelizable), needs a focused toolset, or benefits from a different model. Pick the smallest suitable agent (see the agent param). Pass a COMPLETE, self-contained instruction: the goal, relevant file paths, and exactly what to return. The subagent may run tools autonomously; fold its findings into your own answer afterwards.',
+    description: 'Delegate a self-contained subtask to a subagent that runs fully autonomously and returns its final answer. Use when a piece of work can run independently (parallelizable), needs a focused toolset, or benefits from a different model. Pick the smallest suitable agent (see the agent param). Pass a COMPLETE, self-contained instruction: the goal, relevant file paths, and exactly what to return. The subagent may run tools autonomously; fold its findings into your own answer afterwards. Set worktree:true for a coding delegation that should not touch the main checkout.',
     parameters: {
       prompt: { type: 'string', required: true, description: 'Complete instructions for the subagent — goal, relevant file paths, and the exact output to return' },
       agent: { type: 'string', required: false, description: 'Subagent id: general (default), explore, scout, research, architect, coder, reviewer, tester, web, or a custom configured agent' },
       model: { type: 'string', required: false, description: 'Optional model override "provider/model-id" for this delegation' },
       timeoutMs: { type: 'number', required: false, description: 'Maximum runtime in ms (default from subagentTimeoutMs; max 1800000)' },
+      worktree: { type: 'boolean', required: false, description: 'Run this delegation in its own git worktree and branch so it cannot conflict with parallel edits. The result includes changed files and a patch file to review/apply.' },
     },
     async execute(params, ctx) {
       const { runSubagent } = require('../core/agents');
@@ -1441,22 +1498,25 @@ const TOOLS = {
         parentSession: ctx && ctx.parentSession,
         onProgress: ctx && ctx.progress,
         signal: ctx && ctx.signal,
+        cwd: ctx && ctx.cwd,
+        worktree: !!params.worktree,
         timeoutMs: typeof params.timeoutMs === 'number' ? Math.min(Math.max(params.timeoutMs, 1000), 1800000) : undefined,
       });
       if ('error' in res) return { error: res.error };
       const ms = res.durationMs;
       const usage = `[${res.agent} finished in ${(ms / 1000).toFixed(1)}s \u00B7 ${res.tokensIn + res.tokensOut} tokens \u00B7 ${res.costUsd > 0.001 ? '$' + res.costUsd.toFixed(4) : 'free'}]`;
-      return usage + '\n\n' + res.content;
+      const wt = res.worktree ? formatWorktreeResult(res.worktree, 20000) : '';
+      return usage + '\n\n' + res.content + wt;
     }
   },
   spawn_agents: {
     name: 'spawn_agents',
-    description: 'Fan out a batch of independent subtasks to subagents that run CONCURRENTLY and return their reports together. Use this instead of sequential task calls whenever you can split work into 2+ independent packages (explore separate areas, review separate modules, test separate features). Each task is fully autonomous. Keep each prompt complete and self-contained: goal, file paths, and exactly what to return. Prefer explore for read-only investigation, coder for isolated implementation, reviewer/tester for verification.',
+    description: 'Fan out a batch of independent subtasks to subagents that run CONCURRENTLY and return their reports together. Use this instead of sequential task calls whenever you can split work into 2+ independent packages (explore separate areas, review separate modules, test separate features). Each task is fully autonomous. Keep each prompt complete and self-contained: goal, file paths, and exactly what to return. Prefer explore for read-only investigation, coder for isolated implementation, reviewer/tester for verification. For parallel coders that edit files, set worktree:true on each coding task; each returns a patch you can review and apply.',
     parameters: {
       tasks: {
         type: 'array',
         required: true,
-        description: '1-8 independent delegations. Each item: { agent, prompt, model? }. Agent ids: general, explore, scout, research, architect, coder, reviewer, tester, web, or a configured custom agent.',
+        description: '1-8 independent delegations. Each item: { agent, prompt, model?, worktree? }. Agent ids: general, explore, scout, research, architect, coder, reviewer, tester, web, or a configured custom agent.',
         items: {
           type: 'object',
           properties: {
@@ -1464,6 +1524,7 @@ const TOOLS = {
             prompt: { type: 'string', description: 'Complete, self-contained instructions and the exact output to return' },
             model: { type: 'string', description: 'Optional "provider/model-id" override' },
             timeoutMs: { type: 'number', description: 'Optional per-task timeout in ms' },
+            worktree: { type: 'boolean', description: 'Run this task in its own git worktree/branch (recommended for parallel coders)' },
           },
           required: ['prompt'],
         },
@@ -1480,6 +1541,7 @@ const TOOLS = {
         parentSession: ctx && ctx.parentSession,
         onProgress: ctx && ctx.progress,
         signal: ctx && ctx.signal,
+        cwd: ctx && ctx.cwd,
       });
       const sections = results.map((res, i) => {
         const name = 'agent' in res && res.agent ? res.agent : (tasks[i].agent || 'agent');
@@ -1488,7 +1550,8 @@ const TOOLS = {
         const ok = /** @type {import('../core/agents').SubagentResult} */ (res);
         const secs = (ok.durationMs / 1000).toFixed(1);
         const cost = ok.costUsd > 0.001 ? '$' + ok.costUsd.toFixed(4) : 'free';
-        return head + ' — ' + secs + 's · ' + (ok.tokensIn + ok.tokensOut) + ' tokens · ' + cost + '\n\n' + ok.content;
+        const wt = ok.worktree ? formatWorktreeResult(ok.worktree, 6000) : '';
+        return head + ' — ' + secs + 's · ' + (ok.tokensIn + ok.tokensOut) + ' tokens · ' + cost + '\n\n' + ok.content + wt;
       });
       return '[batch ' + batchId.slice(0, 8) + ' · ' + results.length + ' agents]\n\n' + sections.join('\n\n');
     }

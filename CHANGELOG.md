@@ -25,6 +25,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   instead of stopping after 50 files. Existing `node_modules`/`.git` exclusions,
   result caps, sandbox checks, and abort handling are preserved;
   `LOOM_RG_PATH` overrides the binary.
+- **Repository map tool.** `repo_map` walks source files (skipping dependencies
+  and build output), extracts top-level symbols with lightweight per-language
+  regexes, caches by mtime/size, and ranks files by an optional query so the
+  agent can find the right files before reading them.
+- **Worktree-isolated parallel coders.** `task` and `spawn_agents` accept
+  `worktree: true`; each delegation runs on its own `loom/wt-*` branch under
+  `.loom/worktrees`, and results include changed files plus a binary-safe patch
+  saved under `.loom/patches` for review and `git apply --3way`.
 - **Tool-result cache and unchanged-file dedupe.** `read`/`grep`/`glob` results
   are cached briefly, and identical results are replaced with an
   `[unchanged: ...]` marker when the earlier result is still in context.

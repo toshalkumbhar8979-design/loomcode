@@ -77,6 +77,7 @@ const TOOL_TO_PERMISSION = {
   write: 'edit',
   glob: 'glob',
   grep: 'grep',
+  repo_map: 'read',
   bash: 'bash',
   sandbox: 'bash',   // same command gate as bash (danger heuristics apply)
   task: 'task',
@@ -354,7 +355,8 @@ class PermissionManager {
     switch (toolName) {
       case 'bash':
       case 'sandbox': return String(inp.command ?? inp.args ?? '');
-      case 'read': return normPathArg(inp.filePath || inp.path || '', cwd);
+      case 'read':
+      case 'repo_map': return normPathArg(inp.filePath || inp.path || '', cwd);
       case 'edit':
       case 'write': return normPathArg(inp.filePath || inp.path || '', cwd);
       case 'glob': return String(inp.pattern ?? '');

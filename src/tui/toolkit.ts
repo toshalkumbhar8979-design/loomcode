@@ -60,6 +60,12 @@ const TOOL_DISPLAY: Record<string, ToolDisplay> = Object.assign(Object.create(nu
     label: (i) => "Grep \"" + String(i?.pattern || "") + "\"",
     diffs: null,
   },
+  repo_map: {
+    icon: "∗",
+    pending: "Mapping repository...",
+    label: (i) => "Map " + String(i?.path || "repo") + (i?.query ? " \"" + String(i.query) + "\"" : ""),
+    diffs: null,
+  },
   webfetch: {
     icon: "%",
     pending: "Fetching from the web...",

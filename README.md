@@ -23,7 +23,7 @@ An AI-powered coding agent for the terminal with multi-provider support and a fu
 - OpenCode-style agents — primary agents (`build`/`plan`/`chat`) plus delegating subagents (`explore`, `scout`, `general`) invoked automatically via the `task` tool or manually via `@agent` mentions
 - LOOM.md / AGENTS.md project memory (cwd + parent directories) 
 - Multi-provider: Anthropic, OpenAI, NVIDIA, Google Gemini, OpenRouter, Local (Ollama) — with automatic retries (Retry-After aware), rate-limit waits, quota-driven model switching, and compact-and-retry on context overflow
-- Built-in tools: read, write, edit (multi-edit), bash (timeouts + interrupt), grep/glob (ripgrep-accelerated), webfetch, todowrite, todoread, tasks — results capped at 100k chars
+- Built-in tools: read, write, edit (multi-edit), bash (timeouts + interrupt), grep/glob (ripgrep-accelerated), repo_map (ranked file/symbol map), webfetch, todowrite, todoread, tasks — results capped at 100k chars
 - Opt-in formatter + LSP verification: `formatter: true` formats writes/edits; `lsp: true` appends fresh diagnostics to the same tool result so the agent fixes type/lint errors in the same turn
 - Agentic tool loop (multiple tool calls per turn)
 - MCP (Model Context Protocol) server integration — MCP tools are permission-gated (`mcp` rule, default ask)
@@ -294,6 +294,14 @@ so delegation always terminates. Tools run on the normal user system by default;
 the Docker sandbox is used only when the user or the agent explicitly selects
 the `sandbox` tool / `sandbox: true`.
 
+For parallel coding, set `worktree: true` on a `task` or `spawn_agents` item.
+Each run gets its own `loom/wt-*` branch under `.loom/worktrees`, so edits cannot
+collide with the main checkout or with other coders. The result lists changed
+files and saves a binary-safe patch under `.loom/patches`; review it and apply
+with `git apply --3way <patch>`. The worktree starts from `HEAD`, so uncommitted
+changes in the main checkout are not included; commit or stash them first if the
+coder needs them.
+
 ### Three ways to invoke a subagent
 
 1. **Automatic — the main agent calls `task` itself.** When a turn would
@@ -406,7 +414,7 @@ LoomCode/
 │   │   ├── local.js         # Local (Ollama) connector
 │   │   └── custom.js        # Custom provider host
 │   ├── tools/
-│   │   └── index.js         # read/write/edit/bash/grep/glob/webfetch/todowrite/task
+│   │   └── index.js         # read/write/edit/bash/grep/glob/repo_map/webfetch/todowrite/task
 │   ├── config/
 │   │   ├── settings.js      # ~/.loom/config.json persistence
 │   │   └── provider-cmd.js  # /connect command logic

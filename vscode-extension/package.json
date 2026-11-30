@@ -1,8 +1,8 @@
 {
   "name": "loomcode-vscode",
   "displayName": "Loom Code",
-  "description": "Drive the Loom Code terminal agent from VS Code: chat terminal, selection Q&A, and the Loom browser UI docked as an editor panel.",
-  "version": "0.0.1",
+  "description": "A real Loom Code workspace assistant for VS Code: ACP chat, terminal chat, selection Q&A, and the Loom browser UI.",
+  "version": "0.1.0",
   "publisher": "loomcode",
   "license": "MIT",
   "repository": {
@@ -26,7 +26,8 @@
   "icon": false,
   "main": "./extension.js",
   "scripts": {
-    "vscode:prepublish": "node --check extension.js"
+    "check": "node --check extension.js",
+    "vscode:prepublish": "npm run check"
   },
   "contributes": {
     "configuration": {
@@ -41,10 +42,26 @@
           "type": "number",
           "default": 180,
           "description": "Timeout in seconds for headless `loom -p` questions."
+        },
+        "loomcode.chatMode": {
+          "type": "string",
+          "enum": ["build", "plan", "chat"],
+          "enumDescriptions": [
+            "Full development tools",
+            "Read-only planning mode",
+            "Conversation only"
+          ],
+          "default": "build",
+          "description": "Default Loom mode for the docked ACP chat."
         }
       }
     },
     "commands": [
+      {
+        "command": "loomcode.openChat",
+        "title": "Loom: Open Chat Panel",
+        "category": "Loom"
+      },
       {
         "command": "loomcode.openTerminal",
         "title": "Loom: Open Chat Terminal",

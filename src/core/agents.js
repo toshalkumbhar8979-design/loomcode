@@ -12,6 +12,7 @@
 //   optional model ("provider/model-id"), prompt (extra system text), and
 //   temperature. User config (~/.loom/config.json → config.agents) merges over
 //   the built-ins and can add custom subagents or disable any agent.
+const path = require('path');
 const { loadConfig } = require('../config/settings');
 
 // Registry of live child sessions keyed by runId — the parent TUI and the
@@ -254,6 +255,7 @@ function buildSubagentBlock(agent) {
  *  @property {number} durationMs     wall time of the run
  *  @property {boolean} interrupted   true when aborted mid-run
  *  @property {string} [error]        set when the child returned an error result
+ *  @property {{path: string, branch: string, patch: string, patchPath: string, files: Array<string>, error?: string}} [worktree] isolated worktree result
  */
 /** @typedef {{error: string}} SubagentError */
 
@@ -268,6 +270,8 @@ function buildSubagentBlock(agent) {
  *  @param {AbortSignal|null} [opts.signal]
  *  @param {number} [opts.timeoutMs]
  *  @param {string} [opts.contextBlock]
+ *  @param {string} [opts.cwd]
+ *  @param {boolean} [opts.worktree]
  *  @param {function} [opts.onProgress]
  *  @returns {Promise<SubagentResult|SubagentError>} */
 async function runSubagent(opts) {
@@ -287,6 +291,26 @@ async function runSubagent(opts) {
   const child = new Session();
   child._isChild = true;
   child.agent = agent;
+
+  /** @type {import('./worktree').WorktreeInfo|null} */
+  let wt = null;
+  /** @type {import('./worktree').WorktreeResult|null} */
+  let wtResult = null;
+  if (opts.cwd) {
+    child.cwd = path.resolve(opts.cwd);
+    child.permissions.cwd = child.cwd;
+    child.systemPrompt = child.buildSystemPrompt();
+  }
+  if (opts.worktree) {
+    const { createWorktree } = require('./worktree');
+    const created = createWorktree({ cwd: opts.cwd || process.cwd(), id: runId });
+    if (!created.ok) return { error: 'Worktree: ' + created.error };
+    wt = { path: created.path, branch: created.branch, repoRoot: created.repoRoot, base: created.base };
+    child.cwd = wt.path;
+    child.permissions.cwd = wt.path;
+    child.systemPrompt = child.buildSystemPrompt();
+  }
+
   if (parent) {
     child.config = {
       ...parent.config,
@@ -360,7 +384,10 @@ async function runSubagent(opts) {
       child.interrupt();
       progress('error', 'Subagent timed out after ' + Math.ceil(timeoutMs / 1000) + 's.');
     }, timeoutMs);
-    const fullPrompt = opts.contextBlock ? prompt + '\n\n' + opts.contextBlock : prompt;
+    const wtBlock = wt
+      ? '## Isolated worktree\nWork only inside this dedicated git worktree: ' + wt.path + '\nBranch: ' + wt.branch + '. Relative paths and shell commands resolve here. Do not edit the main checkout.\n\n'
+      : '';
+    const fullPrompt = wtBlock + (opts.contextBlock ? prompt + '\n\n' + opts.contextBlock : prompt);
     resp = await child.sendUserMessage(fullPrompt, {
       onDelta: (t) => progress('delta', t),
       onReasoning: (t) => progress('reasoning', t),
@@ -370,6 +397,21 @@ async function runSubagent(opts) {
   } finally {
     if (deadlineTimer) clearTimeout(deadlineTimer);
     subagentChildren.delete(runId);
+    if (wt) {
+      try {
+        const { finishWorktree } = require('./worktree');
+        wtResult = finishWorktree(wt, runId);
+      } catch (e) {
+        wtResult = {
+          path: wt.path,
+          branch: wt.branch,
+          patch: '',
+          patchPath: '',
+          files: [],
+          error: e && e.message ? e.message : String(e),
+        };
+      }
+    }
   }
   const durationMs = Date.now() - t0;
   const interrupted = !!resp.interrupted;
@@ -380,7 +422,7 @@ async function runSubagent(opts) {
     foldIntoParent();
     fireStop('timeout');
     const errMsg = '[subagent timeout] ' + agent.name + ' exceeded its ' + Math.ceil(timeoutMs / 1000) + 's limit.';
-    return { agent: agent.name, id: agent.id, runId, content: errMsg, tokensIn: child.tokensIn, tokensOut: child.tokensOut, costUsd: child.sessionCost, durationMs, interrupted: true, error: errMsg };
+    return { agent: agent.name, id: agent.id, runId, content: errMsg, tokensIn: child.tokensIn, tokensOut: child.tokensOut, costUsd: child.sessionCost, durationMs, interrupted: true, error: errMsg, ...(wtResult ? { worktree: wtResult } : {}) };
   }
 
   fireStop(resp.type || 'end');
@@ -401,6 +443,7 @@ async function runSubagent(opts) {
       durationMs,
       interrupted,
       error: errMsg,
+      ...(wtResult ? { worktree: wtResult } : {}),
     };
   }
   const content = String(resp.content || '(no response)');
@@ -419,6 +462,7 @@ async function runSubagent(opts) {
     costUsd: child.sessionCost,
     durationMs,
     interrupted,
+    ...(wtResult ? { worktree: wtResult } : {}),
   };
 }
 
@@ -450,10 +494,11 @@ function buildContextDigest(parentSession) {
 // round trip instead of N sequential ones; the orchestrator can request a whole
 // investigation in a single tool call. Results are returned in input order.
 /** @param {object} opts
- *  @param {Array<{agent?: string, prompt: string, model?: string, timeoutMs?: number}>} opts.tasks
+ *  @param {Array<{agent?: string, prompt: string, model?: string, timeoutMs?: number, worktree?: boolean}>} opts.tasks
  *  @param {number} [opts.concurrency]
  *  @param {import('./session').Session|null} [opts.parentSession]
  *  @param {AbortSignal|null} [opts.signal]
+ *  @param {string} [opts.cwd]
  *  @param {boolean} [opts.context] include a parent-conversation digest
  *  @param {function} [opts.onProgress]
  *  @returns {Promise<{batchId: string, results: Array<SubagentResult|SubagentError>}>} */
@@ -482,6 +527,8 @@ async function runSubagents(opts) {
         parentSession: opts.parentSession,
         onProgress: wrapProgress,
         signal: opts.signal,
+        cwd: opts.cwd,
+        worktree: !!t.worktree,
         timeoutMs: typeof t.timeoutMs === 'number'
           ? Math.min(Math.max(t.timeoutMs, 1000), 1800000)
           : undefined,

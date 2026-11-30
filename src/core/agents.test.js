@@ -6,6 +6,7 @@ import { test, expect, beforeAll, afterAll } from "bun:test";
 import os from "os";
 import fs from "fs";
 import path from "path";
+import { spawnSync } from "child_process";
 
 const CFG_TMP = path.join(os.tmpdir(), "loom-agents-cfg-" + process.pid + "-" + Date.now());
 process.env.LOOM_CONFIG_DIR = CFG_TMP;
@@ -32,7 +33,7 @@ test("registry: built-in primaries and subagents with tool filters", () => {
   expect(all.scout.mode).toBe("subagent");
   // subagent defaults: everything except delegation (no recursion)
   expect(all.general.tools).toContain("!task");
-  expect(all.explore.tools).toEqual(["read", "glob", "grep", "webfetch", "websearch", "todowrite", "todoread"]);
+  expect(all.explore.tools).toEqual(["read", "glob", "grep", "repo_map", "webfetch", "websearch", "todowrite", "todoread"]);
 });
 
 test("tool patterns: last-match-wins with wildcards and denies", () => {
@@ -66,7 +67,7 @@ test("filterToolDefs: schema list is filtered per agent", async () => {
   const explore = agents.resolveAgent("explore");
   const filtered = agents.filterToolDefs(explore, all);
   const names = filtered.map((d) => d.name).sort();
-  expect(names).toEqual(["glob", "grep", "read", "todoread", "todowrite", "webfetch", "websearch"]);
+  expect(names).toEqual(["glob", "grep", "read", "repo_map", "todoread", "todowrite", "webfetch", "websearch"]);
   const general = agents.resolveAgent("general");
   const gNames = agents.filterToolDefs(general, all).map((d) => d.name);
   expect(gNames).toContain("bash");
@@ -165,6 +166,44 @@ test("runSubagent: child session runs the delegated prompt with agent gating and
     expect(agents.agentToolAllowed(captured.agent, "task")).toBe(false);
   } finally {
     Session.prototype.runTurn = origRunTurn;
+  }
+});
+
+test("runSubagent: worktree option isolates edits and returns a patch", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "loom-agents-wt-"));
+  const run = (args) => {
+    const res = spawnSync("git", args, { cwd: dir, encoding: "utf8", windowsHide: true });
+    if (res.status !== 0) throw new Error("git " + args.join(" ") + ": " + (res.stderr || res.stdout));
+  };
+  run(["init"]);
+  run(["config", "user.email", "test@example.com"]);
+  run(["config", "user.name", "Loom Test"]);
+  run(["config", "core.autocrlf", "false"]);
+  fs.writeFileSync(path.join(dir, "a.txt"), "base\n");
+  run(["add", "a.txt"]);
+  run(["commit", "-m", "init"]);
+
+  const origRunTurn = Session.prototype.runTurn;
+  Session.prototype.runTurn = async function () {
+    fs.writeFileSync(path.join(this.cwd, "a.txt"), "worktree\n");
+    return { type: "text", content: "changed" };
+  };
+  try {
+    const res = await agents.runSubagent({
+      agentId: "general",
+      prompt: "edit a.txt",
+      cwd: dir,
+      worktree: true,
+    });
+    expect(res.error).toBeUndefined();
+    expect(res.worktree).toBeDefined();
+    expect(res.worktree.branch).toContain("loom/wt-");
+    expect(res.worktree.patch).toContain("+worktree");
+    expect(res.worktree.files.some((f) => f.includes("a.txt"))).toBe(true);
+    expect(fs.readFileSync(path.join(dir, "a.txt"), "utf8")).toBe("base\n");
+  } finally {
+    Session.prototype.runTurn = origRunTurn;
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
   }
 });
 

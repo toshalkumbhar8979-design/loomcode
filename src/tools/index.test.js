@@ -27,7 +27,7 @@ function tmpFile(name, content) {
 
 test("getToolDefinitions: build exposes all base tools", () => {
   const defs = tools.getToolDefinitions("build");
-  expect(defs.map((d) => d.name).sort()).toEqual(["ask", "bash", "browser", "edit", "glob", "grep", "lsp", "mcp", "read", "sandbox", "spawn_agents", "task", "tasks", "todoread", "todowrite", "webfetch", "websearch", "write"]);
+  expect(defs.map((d) => d.name).sort()).toEqual(["ask", "bash", "browser", "edit", "glob", "grep", "lsp", "mcp", "read", "repo_map", "sandbox", "spawn_agents", "task", "tasks", "todoread", "todowrite", "webfetch", "websearch", "write"]);
   for (const d of defs) {
     expect(d.description).toBeTruthy();
     expect(d.input_schema).toBeTruthy();
@@ -37,7 +37,7 @@ test("getToolDefinitions: build exposes all base tools", () => {
 
 test("getToolDefinitions: plan exposes read-only tools + task, chat none", () => {
   const plan = tools.getToolDefinitions("plan");
-  expect(plan.map((d) => d.name).sort()).toEqual(["glob", "grep", "read", "spawn_agents", "task", "todoread", "todowrite", "webfetch", "websearch"]);
+  expect(plan.map((d) => d.name).sort()).toEqual(["glob", "grep", "read", "repo_map", "spawn_agents", "task", "todoread", "todowrite", "webfetch", "websearch"]);
   expect(tools.getToolDefinitions("chat")).toEqual([]);
 });
 
@@ -349,6 +349,20 @@ test("glob: absolute patterns resolve their own search root", async () => {
   const out = String(res.result);
   expect(out).toContain("a.txt");
   expect(out).toContain("b.txt");
+});
+
+test("repo_map: ranks files and symbols, skips node_modules", async () => {
+  const dir = path.join(tmpDir, "repo-map-tool");
+  fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+  fs.mkdirSync(path.join(dir, "node_modules", "pkg"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "src", "auth.js"), "export function login() {}\n", "utf8");
+  fs.writeFileSync(path.join(dir, "src", "db.js"), "export const query = () => {};\n", "utf8");
+  fs.writeFileSync(path.join(dir, "node_modules", "pkg", "index.js"), "export function ignored() {}\n", "utf8");
+  const res = await tools.executeTool("repo_map", { path: dir, query: "login" });
+  const out = String(res.result);
+  expect(out).toContain("src/auth.js");
+  expect(out).toContain("L1 function login");
+  expect(out).not.toContain("node_modules");
 });
 
 test("read: cache reflects file changes", async () => {
