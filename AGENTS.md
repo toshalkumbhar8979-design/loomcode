@@ -13,7 +13,7 @@
 
 ## The full test gate — run before every push
 
-Exactly: `bun run test` — must exit 0. It runs three stages:
+Exactly: `bun run test` — must exit 0. It runs four stages:
 
 1. `bun run src/tui/test-interactive.tsx` — 42 keyboard-interaction tests of
    the OpenTUI interface (splash, slash popup, paste, busy-submit hold, caret
@@ -27,7 +27,11 @@ Exactly: `bun run test` — must exit 0. It runs three stages:
    (379 pass / 2 skip across 34 files). When you add a test file under `src/`,
    register it in the `test:unit` script in `package.json` or it will NOT run
    in CI.
-3. `bun run lint:core` — `tsc -p tsconfig.core.json`: strict typecheck of the
+3. `bun run eval:harness` — offline scripted agent-loop scenarios in throwaway
+   workspaces (read/edit, repo_map, tool_search, drive-to-completion, plan
+   guard, permission deny, dedupe, background compaction). No API key or
+   network access; exits non-zero on any failed scenario.
+4. `bun run lint:core` — `tsc -p tsconfig.core.json`: strict typecheck of the
    core JSDoc layer ONLY (`src/core`, `src/providers`, `src/mcp`, `src/skills`,
    `src/tools`, `src/config`). New exports there need `@typedef` JSDoc types
    (see `SpeedStats` in `src/core/session.js` for the pattern).
@@ -35,6 +39,7 @@ Exactly: `bun run test` — must exit 0. It runs three stages:
 Useful partial runs:
 - `bun run test:unit` — unit tests only (fast).
 - `bun run lint:core` — strict core typecheck only.
+- `bun run eval:harness` — offline scripted agent-loop scenarios (no API key).
 - `bun run lint` — full (non-strict) `tsc --noEmit` over everything; this is
   NOT part of the gate because the TUI layer is deliberately lax.
 

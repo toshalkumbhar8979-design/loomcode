@@ -37,6 +37,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   60% context and is applied at the next safe boundary, with canonical sections
   for goal, state, files, decisions, commands/tests, errors, and next steps.
   `compactBackgroundThreshold` controls the trigger (`0`/`false` disables it).
+- **Offline harness evaluation suite.** `bun run eval:harness` runs scripted
+  model turns through the real tool loop in throwaway workspaces, covering
+  read/edit, `repo_map`, adaptive `tool_search`, drive-to-completion, plan-mode
+  guards, permission denies, tool-result dedupe, and background compaction.
 - **Worktree-isolated parallel coders.** `task` and `spawn_agents` accept
   `worktree: true`; each delegation runs on its own `loom/wt-*` branch under
   `.loom/worktrees`, and results include changed files plus a binary-safe patch

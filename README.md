@@ -443,8 +443,27 @@ LoomCode/
 │           └── Toasts.tsx    # Transient notices
 ├── package.json
 ├── LOOM.md                    # Developer reference
+├── scripts/
+│   └── harness-eval.js        # Offline agent-loop evaluation suite
 └── .gitignore
 ```
+
+## Harness evaluation
+
+`bun run eval:harness` runs deterministic, offline scenarios through the real
+agent loop and tools in throwaway workspaces. A scripted fake provider emits
+tool calls and final replies, so no API key or network access is required.
+Scenarios cover read/edit, `repo_map`, adaptive `tool_search`, drive-to-
+completion, plan-mode guards, explicit permission denies, tool-result dedupe,
+and background structured compaction.
+
+```bash
+bun run eval:harness
+bun run eval:harness -- --scenario read-edit
+bun run eval:harness -- --json
+```
+
+The command exits non-zero when any scenario fails and prints a pass/fail score.
 
 ## Configuration
 
