@@ -30,7 +30,7 @@ An AI-powered coding agent for the terminal with multi-provider support and a fu
 - MCP (Model Context Protocol) server integration — MCP tools are permission-gated (`mcp` rule, default ask)
 - Drag-to-copy selections, paste support
 - Session memory, /undo, /redo, /compact, /reset, /fork
-- Automatic npm update check with a dismissible in-TUI upgrade prompt (background, non-blocking)
+- Automatic npm update check with a live in-TUI upgrade prompt, npm output, and one-key restart (background, non-blocking)
 - Background structured compaction: summaries warm at 60% context and apply at the next safe boundary, preserving goal, state, files, decisions, tests, errors, and next steps
 - One-shot print mode: `loom -p "query"`
 - Editor integration via the Agent Client Protocol (ACP): `loom acp` (JSON-RPC over stdio) so Zed, JetBrains, and Neovim plugins can drive Loom as their coding agent
@@ -431,7 +431,7 @@ LoomCode/
 │       ├── toolkit.ts        # Tool output formatting helpers
 │       ├── reports.ts        # /help, /status, /keybinds text
 │       ├── suite-home.ts     # Temp HOME for the interactive test suite
-│       ├── test-interactive.tsx  # 44 keyboard-interaction tests
+│       ├── test-interactive.tsx  # 45 keyboard-interaction tests
 │       ├── shell/
 │       │   ├── Boot.tsx      # Splash: anchored robot head, tagline, composer
 │       │   ├── LoomBar.tsx   # Composer + status rows

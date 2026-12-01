@@ -15,11 +15,11 @@
 
 Exactly: `bun run test` — must exit 0. It runs four stages:
 
-1. `bun run src/tui/test-interactive.tsx` — 44 keyboard-interaction tests of
+1. `bun run src/tui/test-interactive.tsx` — 45 keyboard-interaction tests of
    the OpenTUI interface (splash, slash popup, paste, busy-submit hold, caret
    editing, markdown rendering, permission popup, /budget, /skills, /mcp,
    /connectors, /sandbox wizard, keybind rebinds, /undo /redo /export, /review …).
-   **Verify the `ALL 44 TESTS PASSED` line**: `src/tui-preload.js` records
+   **Verify the `ALL 45 TESTS PASSED` line**: `src/tui-preload.js` records
    `uncaughtException` into `~/.loom/tui-crash.log` instead of crashing, so an
    import-time error in the TUI layer can make this stage print nothing and
    still exit 0 (silent no-op). If the summary is missing, check that log.

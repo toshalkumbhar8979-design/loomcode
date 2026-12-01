@@ -10,6 +10,9 @@ process.env.LOOM_NO_UPDATE_CHECK = "1";
 process.env.LOOM_SANDBOX = "0";
 process.env.LOOM_PTY = "0";
 import "./suite-home.ts";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { testRender } from "@opentui/solid";
 import { App } from "./App.tsx";
 import {
@@ -851,6 +854,41 @@ header("44: /update checks npm and opens the prompt");
     else process.env.LOOM_NO_UPDATE_CHECK = prevNoUpdate;
   }
   ok("manual update check");
+}
+
+header("45: update streams npm output and offers restart");
+{
+  resetUi();
+  const fakeDir = fs.mkdtempSync(path.join(os.tmpdir(), "loom-fake-npm-"));
+  const isWin = process.platform === "win32";
+  const fakeNpm = path.join(fakeDir, isWin ? "npm.cmd" : "npm");
+  const fakeBody = isWin
+    ? "@echo off\r\necho fake npm start\r\necho changed 1 package\r\nexit /b 0\r\n"
+    : "#!/bin/sh\necho fake npm start\necho changed 1 package\nexit 0\n";
+  fs.writeFileSync(fakeNpm, fakeBody, "utf8");
+  if (!isWin) fs.chmodSync(fakeNpm, 0o755);
+  const prevPath = process.env.PATH;
+  process.env.PATH = fakeDir + path.delimiter + (prevPath || "");
+  openModal({
+    type: "update",
+    current: "1.0.0",
+    latest: "1.0.1",
+    name: "loom-agent",
+    command: "npm install -g loom-agent@latest",
+  });
+  try {
+    await waitForFrame(x => x.includes("Update available"), "update prompt for live run");
+    setup.mockInput.typeText("1");
+    const f = await waitForFrame(x => x.includes("Update installed") && x.includes("Restart loom now"), "update completion");
+    console.assert(f.includes("fake npm start") || f.includes("changed 1 package"), "FAIL: npm output should stream into the prompt");
+    setup.mockInput.typeText("2");
+    await waitFor(() => !modal(), "close completed update prompt");
+  } finally {
+    if (prevPath === undefined) delete process.env.PATH;
+    else process.env.PATH = prevPath;
+    fs.rmSync(fakeDir, { recursive: true, force: true });
+  }
+  ok("live update output and restart option");
 }
 
 console.log("");

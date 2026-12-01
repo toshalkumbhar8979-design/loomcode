@@ -7,7 +7,7 @@ import { createTimeline } from "@opentui/core";
 import path from "path";
 import fs from "fs";
 import os from "os";
-import { execSync } from "child_process";
+import { execSync, spawn } from "child_process";
 import { palette, setTheme, themeOptions, themeName, WORDMARK_CODE_PLAIN, VERSION } from "./design.ts";
 import {
   messages, setMessages, input, setInput, cursor, setCursor, setDraft,
@@ -143,6 +143,53 @@ export function App(props: { initialPrompt?: string; resumeSession?: string; aut
       else console.log("   Nothing to save yet. Start chatting and Loom will save automatically.");
       console.log("");
       process.exit(code);
+    }, 150);
+  }
+
+  async function restart() {
+    persistUi();
+    sessionClosing = true;
+    if (sessionSaveTimer) { clearTimeout(sessionSaveTimer); sessionSaveTimer = null; }
+    sessionSaveQueued = false;
+    if (sessionSaveInFlight) { try { await sessionSaveInFlight; } catch {} }
+    let savedId = "";
+    try {
+      const saved = saveSession(syncSessionForSave());
+      if (saved.id) savedId = saved.id;
+    } catch {}
+    try { renderer.destroy(); } catch {}
+    setTimeout(() => {
+      const raw = process.argv.slice(1);
+      const args = raw.length ? [raw[0]] : [];
+      for (let i = 1; i < raw.length; i++) {
+        const a = raw[i];
+        if (a === "-s" || a === "--session") { i++; continue; }
+        if (a === "-c" || a === "--continue") continue;
+        if (a === "--auto" || a === "-a") {
+          if (!args.includes(a)) args.push(a);
+          continue;
+        }
+        if (a === "--") break;
+      }
+      if (savedId) args.push("-s", savedId);
+      try {
+        const child = spawn(process.execPath, args, {
+          cwd: process.cwd(),
+          env: { ...process.env, LOOM_START_CWD: process.env.LOOM_START_CWD || process.cwd() },
+          stdio: "inherit",
+          windowsHide: false,
+        });
+        const fallback = setTimeout(() => process.exit(0), 2000);
+        child.once("spawn", () => { clearTimeout(fallback); process.exit(0); });
+        child.once("error", (e) => {
+          clearTimeout(fallback);
+          console.error("Restart failed:", e);
+          process.exit(1);
+        });
+      } catch (e) {
+        console.error("Restart failed:", e);
+        process.exit(1);
+      }
     }, 150);
   }
 
@@ -1763,7 +1810,7 @@ export function App(props: { initialPrompt?: string; resumeSession?: string; aut
             {m.type === "graph" ? <GraphModal graph={m.graph} err={m.graphError} /> : null}
             {m.type === "subagents" ? <SubagentPanel /> : null}
             {m.type === "subagent_detail" ? <SubagentDetailPanel /> : null}
-            {m.type === "update" ? <UpdateModal info={m} /> : null}
+            {m.type === "update" ? <UpdateModal info={m} onRestart={restart} /> : null}
           </box>
         );
       })()}
