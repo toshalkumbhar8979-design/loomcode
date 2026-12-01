@@ -4,6 +4,14 @@ All notable changes to **Loom Code** are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.3] - 2026-12-01
+
+### Fixed
+- **The update prompt now shows the real upgrade run and can restart Loom.**
+  `npm install -g` output streams live in the panel, successful installs offer
+  `Restart loom now`, and failed installs show the error tail with a retry
+  option instead of leaving the old process running silently.
+
 ## [1.8.2] - 2026-12-01
 
 ### Added
