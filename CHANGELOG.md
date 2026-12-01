@@ -4,7 +4,7 @@ All notable changes to **Loom Code** are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.8.0] - 2026-12-01
+## [1.8.1] - 2026-12-01
 
 ### Added
 - **Splash version badge.** The splash screen shows `loomcode <version>` in the
@@ -13,6 +13,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   dismissible popup with the current and latest versions, an in-place
   `npm install -g loom-agent@latest` upgrade, and a continue option. The check
   and upgrade run in the background; offline or up-to-date launches stay silent.
+
+### Changed
+- **Update checks no longer gate startup.** The TUI renders first and probes
+  npm asynchronously; only non-TUI entry points keep the throttled stderr hint.
+
+### Fixed
+- **Version metadata now comes from `package.json` everywhere.** The Codex
+  User-Agent and MCP client handshake no longer carry stale hardcoded versions.
+- **LSP shutdown no longer emits EPIPE.** Stdin errors are ignored when a
+  language server exits mid-write, so closing a session cannot crash the host.
+
+## [1.8.0] - 2026-12-01
+
+### Added
 - **OpenCode-style `loom auth login` flow.** The CLI now uses Clack prompts
   with an `Add credential` intro, hinted provider and login-method pickers, an
   `Other` provider entry, browser/device authorization progress spinners, and a
@@ -66,14 +80,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Successful sign-in now activates the provider and a usable model.** The
   vault credential is saved, the active provider/model is written to config,
   and the CLI prints how to start using it immediately.
-- **Update checks no longer gate startup.** The TUI renders first and probes
-  npm asynchronously; only non-TUI entry points keep the throttled stderr hint.
 
 ### Fixed
-- **Version metadata now comes from `package.json` everywhere.** The Codex
-  User-Agent and MCP client handshake no longer carry stale hardcoded versions.
-- **LSP shutdown no longer emits EPIPE.** Stdin errors are ignored when a
-  language server exits mid-write, so closing a session cannot crash the host.
 - **Piped API keys are masked.** Non-interactive `loom auth login` input no
   longer echoes the key to the terminal or CI logs.
 
