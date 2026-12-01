@@ -1,4 +1,6 @@
 const { spawn } = require('child_process');
+const VERSION = require('../../package.json').version;
+const CLIENT_INFO = { name: 'loom', version: VERSION };
 // Minimal OS/runtime baseline handed to every spawned MCP server (see note in
 // connectToJson). Explicit cfg.env keys are layered on top per server.
 const MCP_ENV_KEYS = [
@@ -178,7 +180,7 @@ async function getTools() {
     let child;
     try {
       child = await connectToJson(cfg, 8000);
-      await callRpc(child, 'initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'loom', version: '1.0.0' } }, 10000).catch(() => ({}));
+      await callRpc(child, 'initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: CLIENT_INFO }, 10000).catch(() => ({}));
       notify(child, 'notifications/initialized', {});
       const toolsRes = await callRpc(child, 'tools/list', {}, 10000).catch(() => ({ tools: [] }));
       entry.tools = (toolsRes && toolsRes.tools) || [];
@@ -210,7 +212,7 @@ async function callTool(server, toolName, input, opts = {}) {
       if (opts.signal.aborted) abort();
       else opts.signal.addEventListener('abort', abort, { once: true });
     }
-    await callRpc(child, 'initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'loom', version: '1.0.0' } }, 10000).catch(() => ({}));
+    await callRpc(child, 'initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: CLIENT_INFO }, 10000).catch(() => ({}));
     notify(child, 'notifications/initialized', {});
     const res = await callRpc(child, 'tools/call', { name: toolName, arguments: input }, DEFAULT_RPC_TIMEOUT).catch(() => ({ isError: true, content: [] }));
     if (res === undefined || res.isError) {

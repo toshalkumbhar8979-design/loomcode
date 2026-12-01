@@ -32,7 +32,7 @@ process.on('unhandledRejection', (reason) => {
 
 (async () => {
   try {
-    await updateCheck();
+    updateCheck().catch(() => {});
     await main();
   } catch (err) {
     console.error(err?.message || err);

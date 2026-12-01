@@ -1,15 +1,16 @@
 // Startup update check — a quiet, non-blocking "is there a newer version of
-// loom-agent on npm?" probe that runs once per day and prints at most one line
-// to stderr before the TUI/REPL takes over the terminal.
+// loom-agent on npm?" probe. The TUI checks on every launch and shows an
+// in-app prompt; non-TUI entry points keep the throttled stderr hint.
 //
 // Design constraints:
-//   - Non-blocking: runs concurrently with `main()`, never gates startup, and
+//   - Non-blocking: runs concurrently with the app, never gates startup, and
 //     any failure (offline, registry down, malformed body) is swallowed — this
 //     must never break the app or add latency to first render.
-//   - Throttled: one network probe per 24h, tracked by a stamp file so it
-//     survives across runs.
+//   - Throttled for CLI entry points: one network probe per 24h, tracked by a
+//     stamp file so it survives across runs. The TUI opts into `force` so a
+//     newly published release can be surfaced on the next launch.
 //   - Silent when up-to-date; silent when disabled via LOOM_NO_UPDATE_CHECK.
-//     Only prints when a strictly newer version is actually available.
+//     Only reports when a strictly newer version is actually available.
 //   - Compare is a plain semver-ish tuple compare (major.minor.patch), not a
 //     library — enough for the "newer than installed?" question without a dep.
 
@@ -71,19 +72,22 @@ function markChecked() {
 }
 
 /**
- * Probe npm for the latest `loom-agent` version and, if it's newer than the
- * installed one, print a one-line upgrade hint to stderr. Throttled to one
- * probe per 24h. Never throws, never blocks, and returns the newer version
- * string (or null) so tests can assert the decision without inspecting
- * stderr.
- *
- * @returns {Promise<string|null>} latest version when an upgrade exists, else null
+ * @typedef {{ current: string, latest: string, name: string, command: string }} UpdateInfo
  */
-async function updateCheck() {
+
+/**
+ * Probe npm for the latest `loom-agent` version. Throttled to one probe per
+ * 24h unless `force` is set (the TUI checks on every launch). Never throws,
+ * never blocks, and returns null when the installed version is current.
+ *
+ * @param {{ force?: boolean, fetchImpl?: (input: any, init?: any) => Promise<any> }} [options]
+ * @returns {Promise<UpdateInfo|null>} update details when an upgrade exists
+ */
+async function checkForUpdate(options = {}) {
   if (process.env.LOOM_NO_UPDATE_CHECK) return null;
 
   const now = Date.now();
-  if (now - lastCheckAt() < CHECK_INTERVAL_MS) return null;
+  if (!options.force && now - lastCheckAt() < CHECK_INTERVAL_MS) return null;
 
   // Claim the slot BEFORE the fetch: even if the network call fails we don't
   // want to retry on every startup when offline.
@@ -92,25 +96,43 @@ async function updateCheck() {
   try {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
+    const fetchImpl = options.fetchImpl || fetch;
     let res;
     try {
-      res = await fetch('https://registry.npmjs.org/loom-agent/latest', { signal: ctrl.signal });
+      res = await fetchImpl('https://registry.npmjs.org/loom-agent/latest', { signal: ctrl.signal });
     } finally {
       clearTimeout(timer);
     }
     if (!res || !res.ok) return null;
     const body = /** @type {{version?: unknown}} */ (await res.json());
     const latest = typeof body?.version === 'string' ? body.version : null;
-    if (!isNewer(latest, PKG.version)) return null;
+    if (!latest || !isNewer(latest, PKG.version)) return null;
 
-    process.stderr.write(
-      `\n[loom] New version available: ${PKG.version} → ${latest}\n` +
-      `[loom] Upgrade with: npm install -g ${PKG.name}@latest\n\n`
-    );
-    return latest;
+    return {
+      current: PKG.version,
+      latest,
+      name: PKG.name,
+      command: `npm install -g ${PKG.name}@latest`,
+    };
   } catch {
     return null;
   }
 }
 
-module.exports = { updateCheck, isNewer, parseVersion };
+/**
+ * CLI wrapper around checkForUpdate: keeps the one-line stderr upgrade hint
+ * for non-TUI entry points.
+ *
+ * @returns {Promise<string|null>} latest version when an upgrade exists
+ */
+async function updateCheck() {
+  const info = await checkForUpdate();
+  if (!info) return null;
+  process.stderr.write(
+    `\n[loom] New version available: ${info.current} → ${info.latest}\n` +
+    `[loom] Upgrade with: ${info.command}\n\n`
+  );
+  return info.latest;
+}
+
+module.exports = { updateCheck, checkForUpdate, isNewer, parseVersion };

@@ -168,6 +168,7 @@ class LspConnection {
     this.child.stdout.on('data', (d) => {
       for (const msg of this.decoder.push(d)) this.handleMessage(msg);
     });
+    this.child.stdin.on('error', () => {});
     const initTimer = setTimeout(() => {
       if (this._readyReject) this._readyReject(new Error(`LSP server ${this.id} initialize timed out`));
     }, 30000);
@@ -279,7 +280,7 @@ class LspConnection {
 
   /** @param {object} obj */
   write(obj) {
-    if (!this.child) return;
+    if (!this.child || this.child.stdin.destroyed) return;
     const body = JSON.stringify(obj);
     this.child.stdin.write(`Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`);
   }

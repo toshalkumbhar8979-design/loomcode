@@ -10,7 +10,7 @@ process.env.LOOM_CONFIG_DIR = tmpDir;
 process.env.LOOM_NO_UPDATE_CHECK = ""; // ensure enabled for these tests
 delete process.env.LOOM_NO_UPDATE_CHECK;
 
-const { updateCheck, isNewer, parseVersion } = require("./update.js");
+const { updateCheck, checkForUpdate, isNewer, parseVersion } = require("./update.js");
 
 test("parseVersion extracts major.minor.patch tuple", () => {
   expect(parseVersion("1.5.0")).toEqual([1, 5, 0]);
@@ -42,7 +42,9 @@ test("isNewer is false when either side is unparseable", () => {
 test("LOOM_NO_UPDATE_CHECK short-circuits without touching the network", async () => {
   process.env.LOOM_NO_UPDATE_CHECK = "1";
   const out = await updateCheck();
+  const forced = await checkForUpdate({ force: true });
   expect(out).toBe(null);
+  expect(forced).toBe(null);
   delete process.env.LOOM_NO_UPDATE_CHECK;
 });
 
@@ -71,4 +73,22 @@ test("stamp file records the checked version for diagnostics", async () => {
   const stamp = JSON.parse(fs.readFileSync(stampPath, "utf8"));
   const pkg = require("../../package.json");
   expect(stamp.checked).toBe(pkg.version);
+});
+
+test("checkForUpdate returns structured info and bypasses the daily throttle", async () => {
+  const pkg = require("../../package.json");
+  const fetchImpl = async () => ({ ok: true, json: async () => ({ version: "99.0.0" }) });
+  const info = await checkForUpdate({ force: true, fetchImpl });
+  expect(info).toEqual({
+    current: pkg.version,
+    latest: "99.0.0",
+    name: pkg.name,
+    command: "npm install -g " + pkg.name + "@latest",
+  });
+});
+
+test("checkForUpdate stays silent when the registry has no newer version", async () => {
+  const pkg = require("../../package.json");
+  const fetchImpl = async () => ({ ok: true, json: async () => ({ version: pkg.version }) });
+  expect(await checkForUpdate({ force: true, fetchImpl })).toBe(null);
 });

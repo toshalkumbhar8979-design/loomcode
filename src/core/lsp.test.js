@@ -13,6 +13,7 @@ const lsp = require("./lsp.js");
 
 const fakeScript = String.raw`
 const fs = require('fs');
+process.stdout.on('error', (err) => { if (err.code === 'EPIPE') process.exit(0); });
 let buf = Buffer.alloc(0);
 function send(obj) {
   const body = JSON.stringify(obj);

@@ -1,14 +1,14 @@
 // Loom Code — OpenTUI root. One keyboard dispatcher, one turn engine, one
 // shell. Every key maps to a configured action; every turn streams into the
 // Stage as numbered parts (thought, tool, output, patch, reply).
-import { onMount, onCleanup, createMemo, Show } from "solid-js";
+import { onMount, onCleanup, createMemo, createEffect, createSignal, Show } from "solid-js";
 import { useKeyboard, usePaste, useRenderer, useSelectionHandler } from "@opentui/solid";
 import { createTimeline } from "@opentui/core";
 import path from "path";
 import fs from "fs";
 import os from "os";
 import { execSync } from "child_process";
-import { palette, setTheme, themeOptions, themeName, WORDMARK_CODE_PLAIN } from "./design.ts";
+import { palette, setTheme, themeOptions, themeName, WORDMARK_CODE_PLAIN, VERSION } from "./design.ts";
 import {
   messages, setMessages, input, setInput, cursor, setCursor, setDraft,
   selStart, selEnd, setSelStart, setSelEnd, clearSelection,
@@ -56,7 +56,9 @@ import {
   McpModal, ConnectorsModal, SandboxModal, GraphModal, openGraphModal,
   SubagentPanel, SubagentDetailPanel,
 } from "./overlays/Sheets.tsx";
+import { UpdateModal, type UpdateInfo } from "./overlays/UpdateModal.tsx";
 import { showHelpText, showProvidersText, showAgentsText } from "./reports.ts";
+import { checkForUpdate } from "../core/update.js";
 import { saveSession, saveSessionAsync, loadSession, listSessions, latestSession } from "../core/session-store.js";
 import { loadConfig, saveConfig, hasApiKey } from "../config/settings.js";
 import { loadAgents, resolveAgent } from "../core/agents.js";
@@ -91,6 +93,21 @@ export function App(props: { initialPrompt?: string; resumeSession?: string; aut
   let sessionSaveQueued = false;
   let sessionSaveAppend = true;
   let sessionClosing = false;
+
+  const [pendingUpdate, setPendingUpdate] = createSignal<UpdateInfo | null>(null);
+
+  createEffect(() => {
+    const info = pendingUpdate();
+    if (!info) return;
+    if (permission() || modal() || thinking()) return;
+    if (messages().length > 0 || input().trim()) {
+      setPendingUpdate(null);
+      showToast("Update " + info.latest + " available - run " + info.command, "info", 6000);
+      return;
+    }
+    setPendingUpdate(null);
+    openModal({ type: "update", ...info });
+  });
 
   // Mouse movement is only consumed by the splash robot. Coalesce it to one
   // update per frame and skip it entirely once the transcript is docked, so
@@ -1632,6 +1649,12 @@ export function App(props: { initialPrompt?: string; resumeSession?: string; aut
     if (!process.env.LOOM_NO_SESSION_PROMPT && !autoPerm() && !permission() && !modal() && !props.resumeSession) {
       setTimeout(() => { if (!autoPerm() && !permission() && !modal()) askSessionPermissions(); }, 500);
     }
+    const updateTimer = setTimeout(() => {
+      void checkForUpdate({ force: true }).then((info: UpdateInfo | null) => {
+        if (info) setPendingUpdate(info);
+      }).catch(() => {});
+    }, 900);
+    onCleanup(() => clearTimeout(updateTimer));
     try {
       if (!process.env.LOOM_NO_SESSION_PROMPT && sandbox.sandboxPending()) {
         setTimeout(() => {
@@ -1709,6 +1732,12 @@ export function App(props: { initialPrompt?: string; resumeSession?: string; aut
       onMouseMove={(e: any) => trackPointer(e)}>
       <Shell />
 
+      <Show when={messages().length === 0 && !permission() && !modal()}>
+        <box position="absolute" top={0} right={1} zIndex={20}>
+          <text fg={ui.fgMuted} height={1}>{"loomcode " + VERSION}</text>
+        </box>
+      </Show>
+
       {(() => {
         const m = modal();
         if (!m) return null;
@@ -1725,6 +1754,7 @@ export function App(props: { initialPrompt?: string; resumeSession?: string; aut
             {m.type === "graph" ? <GraphModal graph={m.graph} err={m.graphError} /> : null}
             {m.type === "subagents" ? <SubagentPanel /> : null}
             {m.type === "subagent_detail" ? <SubagentDetailPanel /> : null}
+            {m.type === "update" ? <UpdateModal info={m} /> : null}
           </box>
         );
       })()}

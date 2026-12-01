@@ -139,6 +139,7 @@ test("write/edit: append LSP diagnostics when enabled", async () => {
   const cfgDir = fs.mkdtempSync(path.join(os.tmpdir(), "loom-tools-lsp-cfg-"));
   const script = String.raw`
 const fs = require('fs');
+process.stdout.on('error', (err) => { if (err.code === 'EPIPE') process.exit(0); });
 let buf = Buffer.alloc(0);
 function send(obj) {
   const body = JSON.stringify(obj);

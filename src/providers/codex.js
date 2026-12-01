@@ -5,6 +5,7 @@ const { wrapErr, withTimeout, isAbortError } = require('./openai-compat');
 
 const DEFAULT_BASE_URL = 'https://chatgpt.com/backend-api/codex';
 const SESSION_ID = crypto.randomUUID();
+const VERSION = require('../../package.json').version;
 
 function baseUrl() {
   const value = process.env.LOOM_CODEX_BASE_URL || DEFAULT_BASE_URL;
@@ -131,7 +132,7 @@ async function authHeaders() {
     'OpenAI-Beta': 'responses=experimental',
     originator: 'codex_cli_rs',
     'session_id': SESSION_ID,
-    'User-Agent': 'loom-code/1.7.6',
+    'User-Agent': 'loom-code/' + VERSION,
     'x-codex-exclude': 'tools',
   };
   const accountId = accountIdFor(cred);

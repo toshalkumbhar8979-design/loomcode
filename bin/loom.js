@@ -25,7 +25,7 @@ process.on('unhandledRejection', (reason) => {
     return;
   }
   try {
-    await updateCheck();
+    updateCheck().catch(() => {});
     await main();
   } catch (err) {
     console.error(err?.message || err);

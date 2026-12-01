@@ -6,6 +6,7 @@ process.env.LOOM_MCP_NO_WARM = "1";
 process.env.LOOM_MEM_AUTO = "0";
 process.env.LOOM_NO_CLIPBOARD = "1";
 process.env.LOOM_NO_SESSION_PROMPT = "1";
+process.env.LOOM_NO_UPDATE_CHECK = "1";
 process.env.LOOM_SANDBOX = "0";
 process.env.LOOM_PTY = "0";
 import "./suite-home.ts";
@@ -13,12 +14,12 @@ import { testRender } from "@opentui/solid";
 import { App } from "./App.tsx";
 import {
   input, setDraft, suggestions, autoKind, autoIndex, messages, setMessages, modal,
-  closeModal, getSession, inputMode, setInputMode, thinking, setThinking,
+  openModal, closeModal, getSession, inputMode, setInputMode, thinking, setThinking,
   showToolDetails, setShowToolDetails, showThinking, setShowThinking,
   permission, requestPermission, toasts, setSuggestions, setAutoKind, setAutoIndex,
   setUserExpandedIdx, vimMode, vimNormal, autoPerm, pointer,
 } from "./store.ts";
-import { palette, setTheme, themeName, themeOptions, THEMES, WORDMARK, SPLASH_ART, ROBOT_FRAMES } from "./design.ts";
+import { palette, setTheme, themeName, themeOptions, THEMES, WORDMARK, SPLASH_ART, ROBOT_FRAMES, VERSION } from "./design.ts";
 
 const strip = (s: string) => s.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, "").replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "");
 
@@ -136,6 +137,9 @@ await sleep(400);
   const f = await waitForFrame(x => x.includes("What can I do for you?"), "splash tagline");
   console.assert(f.includes("Use / for slash commands"), "FAIL: splash hint missing");
   console.assert(f.includes("What can I do for you?"), "FAIL: splash prompt missing");
+  console.assert(f.includes("loomcode " + VERSION), "FAIL: splash version tag missing");
+  const firstLine = f.split("\n")[0] || "";
+  console.assert(firstLine.trimEnd().endsWith("loomcode " + VERSION), "FAIL: version tag should sit in the top-right corner");
   console.assert(f.includes("(0 ctx)"), "FAIL: a new session must not start with preloaded context");
   console.assert(f.includes("ctx)"), "FAIL: context gauge should label live context tokens");
   console.assert(SPLASH_ART.length === 13, "FAIL: robot art should be thirteen rows");
@@ -806,6 +810,26 @@ header("42: /review runs the reviewer agent with the review prompt");
   console.assert(sent.includes("uncommitted changes"), "FAIL: default review target missing");
   console.assert(!sent.includes("$ARGUMENTS"), "FAIL: review prompt left $ARGUMENTS unsubstituted");
   ok("review command");
+}
+
+header("43: update prompt shows versions and continue with current");
+{
+  resetUi();
+  openModal({
+    type: "update",
+    current: "1.0.0",
+    latest: "1.0.1",
+    name: "loom-agent",
+    command: "npm install -g loom-agent@latest",
+  });
+  const f = await waitForFrame(x => x.includes("Update available") && x.includes("1.0.1"), "update prompt");
+  console.assert(f.includes("loomcode 1.0.0"), "FAIL: update prompt should show the current version");
+  console.assert(f.includes("Upgrade now"), "FAIL: update prompt should offer upgrade");
+  console.assert(f.includes("Continue with current version"), "FAIL: update prompt should offer continue");
+  setup.mockInput.typeText("2");
+  await waitFor(() => !modal(), "dismiss update prompt");
+  console.assert(!modal(), "FAIL: continue should dismiss the update prompt");
+  ok("update prompt versions and continue");
 }
 
 console.log("");
