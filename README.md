@@ -193,13 +193,14 @@ Zed (add to `~/.config/zed/settings.json`, then Command Palette → `agent: new 
 Full transport spec, JetBrains/Neovim configs, the protocol walkthrough, and a
 self-test client (`node scripts/acp-smoke.js`) live in **[docs/acp.md](docs/acp.md)**.
 
-## Slash Commands (42 total)
+## Slash Commands (45 total)
 
 | Command | Args | Description |
 |---------|------|-------------|
 | `/help` | — | Show help |
 | `/agents` | — | List agents |
 | `/review` | `[commit\|branch\|pr]` | Review changes with the reviewer subagent |
+| `/update` | - | Check npm for a newer version |
 | `/build` | — | Build mode — full tools |
 | `/plan` | — | Plan mode — read only |
 | `/chat` | — | Chat mode — no tools |
@@ -430,7 +431,7 @@ LoomCode/
 │       ├── toolkit.ts        # Tool output formatting helpers
 │       ├── reports.ts        # /help, /status, /keybinds text
 │       ├── suite-home.ts     # Temp HOME for the interactive test suite
-│       ├── test-interactive.tsx  # 43 keyboard-interaction tests
+│       ├── test-interactive.tsx  # 44 keyboard-interaction tests
 │       ├── shell/
 │       │   ├── Boot.tsx      # Splash: anchored robot head, tagline, composer
 │       │   ├── LoomBar.tsx   # Composer + status rows

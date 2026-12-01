@@ -687,6 +687,15 @@ export function App(props: { initialPrompt?: string; resumeSession?: string; aut
     switch (cmd) {
       case "help": showHelpText(); return;
       case "agents": showAgentsText(); return;
+      case "update": {
+        if (thinking()) { showToast("Wait for the current turn to finish before checking for updates", "error"); return; }
+        showToast("Checking npm for updates...", "info", 2000);
+        void checkForUpdate({ force: true, ignoreDisabled: true }).then((info: UpdateInfo | null) => {
+          if (!info) { showToast("loomcode " + VERSION + " is up to date", "ok", 4000); return; }
+          openModal({ type: "update", ...info });
+        }).catch(() => showToast("Update check failed", "error", 4000));
+        return;
+      }
       case "review": {
         if (thinking()) { showToast("Wait for the current turn to finish before starting a review", "error"); return; }
         const { buildReviewPrompt } = require("../core/review-command.js");

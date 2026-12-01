@@ -92,3 +92,14 @@ test("checkForUpdate stays silent when the registry has no newer version", async
   const fetchImpl = async () => ({ ok: true, json: async () => ({ version: pkg.version }) });
   expect(await checkForUpdate({ force: true, fetchImpl })).toBe(null);
 });
+
+test("ignoreDisabled lets the manual update command bypass the opt-out", async () => {
+  process.env.LOOM_NO_UPDATE_CHECK = "1";
+  const fetchImpl = async () => ({ ok: true, json: async () => ({ version: "99.0.0" }) });
+  try {
+    const info = await checkForUpdate({ force: true, ignoreDisabled: true, fetchImpl });
+    expect(info?.latest).toBe("99.0.0");
+  } finally {
+    delete process.env.LOOM_NO_UPDATE_CHECK;
+  }
+});

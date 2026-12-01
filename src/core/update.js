@@ -80,11 +80,11 @@ function markChecked() {
  * 24h unless `force` is set (the TUI checks on every launch). Never throws,
  * never blocks, and returns null when the installed version is current.
  *
- * @param {{ force?: boolean, fetchImpl?: (input: any, init?: any) => Promise<any> }} [options]
+ * @param {{ force?: boolean, ignoreDisabled?: boolean, fetchImpl?: (input: any, init?: any) => Promise<any> }} [options]
  * @returns {Promise<UpdateInfo|null>} update details when an upgrade exists
  */
 async function checkForUpdate(options = {}) {
-  if (process.env.LOOM_NO_UPDATE_CHECK) return null;
+  if (process.env.LOOM_NO_UPDATE_CHECK && !options.ignoreDisabled) return null;
 
   const now = Date.now();
   if (!options.force && now - lastCheckAt() < CHECK_INTERVAL_MS) return null;

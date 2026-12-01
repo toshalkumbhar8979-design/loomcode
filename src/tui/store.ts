@@ -585,6 +585,7 @@ export const SLASH_LIST: SlashCmd[] = [
   { cmd: "resume", desc: "Resume the last session" },
   { cmd: "continue", desc: "Resume the last session" },
   { cmd: "review", desc: "Review changes", args: "[commit|branch|pr]" },
+  { cmd: "update", desc: "Check npm for a newer version" },
 ];
 
 // ─── TUI prefs ───

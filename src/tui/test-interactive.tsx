@@ -832,6 +832,27 @@ header("43: update prompt shows versions and continue with current");
   ok("update prompt versions and continue");
 }
 
+header("44: /update checks npm and opens the prompt");
+{
+  resetUi();
+  const prevNoUpdate = process.env.LOOM_NO_UPDATE_CHECK;
+  delete process.env.LOOM_NO_UPDATE_CHECK;
+  const origFetch = globalThis.fetch;
+  (globalThis as any).fetch = async () => ({ ok: true, json: async () => ({ version: "99.0.0" }) });
+  try {
+    await runSlash("/update");
+    const f = await waitForFrame(x => x.includes("Update available") && x.includes("99.0.0"), "manual update prompt");
+    console.assert(f.includes("loomcode " + VERSION), "FAIL: manual update prompt should show current version");
+    setup.mockInput.typeText("2");
+    await waitFor(() => !modal(), "dismiss manual update prompt");
+  } finally {
+    globalThis.fetch = origFetch;
+    if (prevNoUpdate === undefined) delete process.env.LOOM_NO_UPDATE_CHECK;
+    else process.env.LOOM_NO_UPDATE_CHECK = prevNoUpdate;
+  }
+  ok("manual update check");
+}
+
 console.log("");
 sessMock.sendUserMessage = realSendAll;
 timings.push({ name: curTest, ms: Date.now() - curTestStart });
