@@ -751,6 +751,14 @@ export function App(props: { initialPrompt?: string; resumeSession?: string; aut
         runPrompt(buildReviewPrompt(target), true, "reviewer");
         return;
       }
+      case "security": {
+        if (thinking()) { showToast("Wait for the current turn to finish before starting a security audit", "error"); return; }
+        const { buildSecurityPrompt } = require("../core/security-command.js");
+        const target = args.join(" ").trim();
+        appendMessage({ role: "user", content: raw });
+        runPrompt(buildSecurityPrompt(target), true, "security");
+        return;
+      }
       case "subagents": loadSubagentHistory({ limit: 200 }); openModal({ type: "subagents" }); return;
       case "editor": appendMessage({ role: "system", content: plugin.editorCmd() }); return;
       case "context": {

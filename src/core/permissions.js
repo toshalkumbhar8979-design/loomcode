@@ -1,3 +1,4 @@
+const fs = require('fs');
 const path = require('path');
 const os = require('os');
 
@@ -139,11 +140,34 @@ function normalizeAction(a) {
   return a === 'allow' || a === 'ask' || a === 'deny' ? a : null;
 }
 
-// Normalize any path-like argument for matching: absolute, forward slashes.
+// Canonicalize a path without requiring the leaf to exist: resolve symlinks on
+// the deepest existing ancestor, then re-append the remaining components. This
+// closes the "symlink named notes.txt points at .env" sandbox bypass while
+// still working for files the agent is about to create.
+function realpathSafe(p) {
+  const abs = path.resolve(String(p));
+  const parts = [];
+  let current = abs;
+  while (true) {
+    try {
+      const real = fs.realpathSync.native(current);
+      return parts.length ? path.join(real, ...parts) : real;
+    } catch {}
+    const parent = path.dirname(current);
+    if (parent === current) return abs;
+    parts.unshift(path.basename(current));
+    current = parent;
+  }
+}
+
+// Normalize any path-like argument for matching: canonical, absolute, forward
+// slashes. Canonicalizing here means permission patterns and the
+// external_directory boundary see the real target of a symlink.
 function normPathArg(arg, cwd) {
   if (!arg) return '';
   let p = expandHome(String(arg));
   if (!path.isAbsolute(p)) p = path.resolve(cwd || process.cwd(), p);
+  p = realpathSafe(p);
   return p.replace(/\\/g, '/');
 }
 
@@ -394,5 +418,5 @@ function commandRiskLabel(cmd) {
 module.exports = {
   PermissionManager, ADMIN_PATTERNS, DANGER_PATTERNS, commandRiskLabel,
   PERMISSION_KEYS, DEFAULT_PERMISSIONS, TOOL_TO_PERMISSION,
-  expandHome, wildcardToRegExp, matchNode, normPathArg, ruleKey, splitRuleKey,
+  expandHome, wildcardToRegExp, matchNode, normPathArg, realpathSafe, ruleKey, splitRuleKey,
 };

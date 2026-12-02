@@ -301,9 +301,9 @@ test("runSubagent: deadline interrupts a child and reports an actionable timeout
   }
 }, 5000);
 
-test("registry: specialist subagents (research/coder/reviewer/tester/web) + build orchestrator prompt", () => {
+test("registry: specialist subagents (research/coder/reviewer/security/tester/web) + build orchestrator prompt", () => {
   const all = agents.loadAgents();
-  for (const id of ["research", "coder", "reviewer", "tester", "web"]) {
+  for (const id of ["research", "coder", "reviewer", "security", "tester", "web"]) {
     expect(all[id]).toBeTruthy();
     expect(all[id].mode).toBe("subagent");
     expect(all[id].prompt).toBeTruthy();
@@ -328,6 +328,12 @@ test("registry: specialist subagents (research/coder/reviewer/tester/web) + buil
   expect(agents.agentToolAllowed(all.reviewer, "websearch")).toBe(true);
   expect(agents.agentToolAllowed(all.reviewer, "edit")).toBe(false);
   expect(all.reviewer.prompt).toContain("Determine the review target");
+  expect(agents.agentToolAllowed(all.security, "bash")).toBe(true);
+  expect(agents.agentToolAllowed(all.security, "write")).toBe(false);
+  expect(agents.agentToolAllowed(all.security, "edit")).toBe(false);
+  expect(all.security.prompt).toContain("SOURCE to SINK");
+  expect(all.security.prompt).toContain("CONFIRMED");
+  expect(all.security.prompt).toContain("npm audit --omit=dev --json");
   expect(agents.agentToolAllowed(all.tester, "bash")).toBe(true);
   expect(agents.agentToolAllowed(all.tester, "write")).toBe(true);
   expect(agents.agentToolAllowed(all.coder, "write")).toBe(true);

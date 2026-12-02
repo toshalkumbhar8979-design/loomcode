@@ -8,6 +8,12 @@ if (fs.existsSync(localEnv)) {
   require('dotenv').config({ path: localEnv, override: false });
 }
 
+const earlyArgs = process.argv.slice(2);
+if (earlyArgs.includes('--version') || earlyArgs.includes('-v')) {
+  console.log(`loom-code v${require('../package.json').version}`);
+  process.exit(0);
+}
+
 const { main } = require('./core/cli');
 const { updateCheck } = require('./core/update');
 const { LoomError } = require('./core/errors');

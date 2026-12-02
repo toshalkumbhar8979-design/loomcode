@@ -1382,8 +1382,14 @@ ${this.mode === 'build' ? `- You have all tools available: read, write, edit, ba
           // the saved read/edit rule would be bypassed by checkExternal on
           // every subsequent call).
           let gateKey = permKey;
-          if (action === 'allow' && (permKey === 'read' || permKey === 'edit' || permKey === 'glob' || permKey === 'grep') && /[/\\]/.test(arg)) {
-            const ext = this.permissions.checkExternal(normPathArg(arg, this.cwd || process.cwd()));
+          let extArg = arg;
+          let extCandidate = /[/\\]/.test(arg);
+          if ((permKey === 'glob' || permKey === 'grep') && tc.input) {
+            const p = tc.input.path || tc.input.dir || tc.input.filePath || '';
+            if (p) { extArg = normPathArg(String(p), this.cwd || process.cwd()); extCandidate = true; }
+          }
+          if (action === 'allow' && (permKey === 'read' || permKey === 'edit' || permKey === 'glob' || permKey === 'grep') && extCandidate) {
+            const ext = this.permissions.checkExternal(extArg);
             if (ext !== 'allow') { action = ext; gateKey = 'external_directory'; }
           }
           if (action === 'deny') {

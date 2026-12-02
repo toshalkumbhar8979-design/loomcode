@@ -510,14 +510,22 @@ header("24: /subagents opens the panel without recursion");
   ok("subagents panel");
 }
 
-header("25: /editor reports the configured editor");
+header("25: /editor reports the configured editor without launching it");
 {
   resetUi();
-  await runSlash("/editor");
-  const text = messages().map(m => String(m.content || "")).join("\n");
-  console.assert(text.length > 0, "FAIL: /editor should append the editor command");
-  console.assert(/editor|code|vim|nano|notepad/i.test(text), "FAIL: editor command missing");
-  ok("editor command");
+  const prevDryRun = process.env.LOOM_EDITOR_DRY_RUN;
+  process.env.LOOM_EDITOR_DRY_RUN = "1";
+  try {
+    await runSlash("/editor");
+    const text = messages().map(m => String(m.content || "")).join("\n");
+    console.assert(text.length > 0, "FAIL: /editor should append the editor command");
+    console.assert(/Would open LOOM\.md/i.test(text), "FAIL: editor dry-run message missing");
+    console.assert(/editor/i.test(text), "FAIL: editor command missing");
+  } finally {
+    if (prevDryRun === undefined) delete process.env.LOOM_EDITOR_DRY_RUN;
+    else process.env.LOOM_EDITOR_DRY_RUN = prevDryRun;
+  }
+  ok("editor command dry run");
 }
 
 header("26: /theme picker lists themes and switches");
@@ -889,6 +897,28 @@ header("45: update streams npm output and offers restart");
     fs.rmSync(fakeDir, { recursive: true, force: true });
   }
   ok("live update output and restart option");
+}
+
+header("46: /security runs the security agent with the audit prompt");
+{
+  resetUi();
+  const before = getSession().messages.length;
+  await runSlash("/security");
+  await waitFor(
+    () => !thinking() && messages().some(m => m.role === "assistant" && m.agentLabel === "security"),
+    "security turn"
+  );
+  const ui = messages();
+  const userBubble = ui.find(m => m.role === "user" && String(m.content || "").startsWith("/security"));
+  console.assert(!!userBubble, "FAIL: /security should show a concise user bubble");
+  const asst = ui.find(m => m.role === "assistant" && m.agentLabel === "security");
+  console.assert(!!asst, "FAIL: /security should run as the security agent");
+  const sent = getSession().messages.slice(before).map((m: any) => String(m.content || "")).join("\n");
+  console.assert(sent.includes("security auditor") && sent.includes("adversarial review"), "FAIL: security prompt missing");
+  console.assert(sent.includes("whole repository"), "FAIL: default security target missing");
+  console.assert(sent.includes("CONFIRMED"), "FAIL: security prompt should require evidence classification");
+  console.assert(!sent.includes("$ARGUMENTS"), "FAIL: security prompt left $ARGUMENTS unsubstituted");
+  ok("security command");
 }
 
 console.log("");

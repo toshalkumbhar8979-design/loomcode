@@ -13,9 +13,11 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { urlIsPublic } = require('../core/net-guard');
 
 const INSTALL_HINT = 'Install a browser engine:  npm i playwright  then  npx playwright install chromium  (or install playwright-core and have Chrome/Edge available)';
 const ACTION_TIMEOUT_MS = 30000;
+const HOST_CACHE_MS = 15000;
 
 /** @type {{ browser: any, page: any }|null} */
 let _engine = null;
@@ -40,6 +42,7 @@ function withTimeout(promise, ms) {
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
+/** @returns {{url: string}|{error: string}} */
 function checkUrl(url) {
   const u = String(url || '').trim();
   if (!u) return { error: 'goto needs a url.' };
@@ -49,6 +52,50 @@ function checkUrl(url) {
     return { error: 'Only http/https urls are allowed (got ' + parsed.protocol + ').' };
   }
   return { url: parsed.href };
+}
+
+// The browser is just as much an SSRF primitive as webfetch: prompt-injected
+// page content can tell the model to open http://169.254.169.254/ or a
+// localhost admin panel. Resolve the host before navigating, then re-check
+// every request (redirects, subresources, iframes) through a context route.
+// Host results are cached briefly so a normal page load does not perform a
+// DNS lookup per asset.
+const hostCache = new Map();
+
+async function requestUrlAllowed(parsed) {
+  const key = parsed.hostname.toLowerCase();
+  const now = Date.now();
+  const hit = hostCache.get(key);
+  if (hit && now - hit.at < HOST_CACHE_MS) return hit.public;
+  const ok = await urlIsPublic(parsed);
+  hostCache.set(key, { public: ok, at: now });
+  if (hostCache.size > 500) hostCache.clear();
+  return ok;
+}
+
+async function checkPublicUrl(url) {
+  const u = checkUrl(url);
+  if ('error' in u) return u;
+  const parsed = new URL(u.url);
+  if (!(await requestUrlAllowed(parsed))) {
+    return { error: 'Blocked by browser policy: ' + parsed.hostname + ' is a private/reserved address (SSRF guard)' };
+  }
+  return u;
+}
+
+async function installRequestGuard(context) {
+  await context.route('**/*', async (route) => {
+    const raw = route.request().url();
+    let parsed;
+    try { parsed = new URL(raw); } catch { return route.continue(); }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return route.continue();
+    try {
+      if (!(await requestUrlAllowed(parsed))) return route.abort('blockedbyclient');
+    } catch {
+      return route.abort('blockedbyclient');
+    }
+    return route.continue();
+  });
 }
 
 async function pageSnapshot(page) {
@@ -72,7 +119,11 @@ async function ensurePage() {
   for (const attempt of attempts) {
     try {
       const browser = await withTimeout(attempt(), 20000);
-      const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+      const context = await browser.newContext({
+        viewport: { width: 1280, height: 800 },
+        serviceWorkers: 'block',
+      });
+      await installRequestGuard(context);
       const page = await context.newPage();
       _engine = { browser, page };
       return page;
@@ -104,9 +155,11 @@ async function run(params) {
 
   // Validate inputs BEFORE launching a browser so bad calls fail fast and
   // never spawn a headless process.
+  let gotoUrl = null;
   if (action === 'goto') {
-    const u = checkUrl(params.url);
-    if (u.error) return u;
+    const u = await checkPublicUrl(params.url);
+    if ('error' in u) return u;
+    gotoUrl = u.url;
   }
   if ((action === 'click' || action === 'fill') && !String(params.selector || '').trim()) {
     return { error: action + ' needs a CSS selector.' };
@@ -124,9 +177,8 @@ async function run(params) {
   try {
     switch (action) {
       case 'goto': {
-        const u = checkUrl(params.url);
-        if (u.error) return u;
-        await withTimeout(page.goto(u.url, { waitUntil: 'domcontentloaded', timeout: ACTION_TIMEOUT_MS }), ACTION_TIMEOUT_MS + 2000);
+        if (!gotoUrl) return { error: 'goto needs a url.' };
+        await withTimeout(page.goto(gotoUrl, { waitUntil: 'domcontentloaded', timeout: ACTION_TIMEOUT_MS }), ACTION_TIMEOUT_MS + 2000);
         await page.waitForLoadState('load', { timeout: 10000 }).catch(() => {});
         return 'Opened ' + (await pageSnapshot(page));
       }

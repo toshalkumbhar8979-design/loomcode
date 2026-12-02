@@ -4,6 +4,12 @@
 const path = require("path");
 const { spawnSync } = require("child_process");
 
+const earlyArgs = process.argv.slice(2);
+if (earlyArgs.includes("--version") || earlyArgs.includes("-v")) {
+  console.log("loom-code v" + require("../package.json").version);
+  process.exit(0);
+}
+
 // Preloads are ABSOLUTE paths so Bun starts directly in the user's project
 // directory — see bin/loom-bun.js for why the package-root + chdir dance is
 // gone (it froze the TUI after the first frame).

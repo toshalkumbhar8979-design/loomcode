@@ -34,7 +34,7 @@ An AI-powered coding agent for the terminal with multi-provider support and a fu
 - Background structured compaction: summaries warm at 60% context and apply at the next safe boundary, preserving goal, state, files, decisions, tests, errors, and next steps
 - One-shot print mode: `loom -p "query"`
 - Editor integration via the Agent Client Protocol (ACP): `loom acp` (JSON-RPC over stdio) so Zed, JetBrains, and Neovim plugins can drive Loom as their coding agent
-- OpenCode-style agent harness: main orchestrator agent delegates to specialist subagents (`research`, `coder`, `reviewer`, `tester`, `web`, `explore`, `scout`) via the `task` tool, and a drive-to-completion loop keeps working while todos are still open
+- OpenCode-style agent harness: main orchestrator agent delegates to specialist subagents (`research`, `coder`, `reviewer`, `security`, `tester`, `web`, `explore`, `scout`) via the `task` tool, and a drive-to-completion loop keeps working while todos are still open
 - Headless browser tool (`browser`) — navigate, click, fill, read the DOM, and screenshot real pages from the `web` agent
 - Usage & billing tracking per session + lifetime
 - Hooks: `userPromptSubmit` (block or inject context before a prompt runs) and `subagentStop` in `.loom/hooks.json`
@@ -193,13 +193,14 @@ Zed (add to `~/.config/zed/settings.json`, then Command Palette → `agent: new 
 Full transport spec, JetBrains/Neovim configs, the protocol walkthrough, and a
 self-test client (`node scripts/acp-smoke.js`) live in **[docs/acp.md](docs/acp.md)**.
 
-## Slash Commands (45 total)
+## Slash Commands (46 total)
 
 | Command | Args | Description |
 |---------|------|-------------|
 | `/help` | — | Show help |
 | `/agents` | — | List agents |
 | `/review` | `[commit\|branch\|pr]` | Review changes with the reviewer subagent |
+| `/security` | `[path\|commit\|deps]` | Audit for vulnerabilities with the security subagent |
 | `/update` | - | Check npm for a newer version |
 | `/build` | — | Build mode — full tools |
 | `/plan` | — | Plan mode — read only |
@@ -291,7 +292,7 @@ tool when a subtask warrants it, or **manually**, when you prefix a message with
 | `scout`   | `read`, `glob`, `grep`, `webfetch` | External research: fetch docs, check APIs and dependencies. Read-only. |
 | `general` | all tools, minus `task` | General-purpose autonomous subagent for self-contained implementation tasks, bug fixes, and multi-step work. |
 | `architect` | read-only, minus `task` | Maps system boundaries, risks, and a minimal implementation plan for broad changes. |
-| `coder` / `tester` / `reviewer` | scoped tools, minus `task` | Implement, verify, and review focused work packages. |
+| `coder` / `tester` / `reviewer` / `security` | scoped tools, minus `task` | Implement, verify, review, and adversarially audit focused work packages. |
 
 Every subagent cannot delegate further (subagents never get the `task` tool),
 so delegation always terminates. Tools run on the normal user system by default;
@@ -343,6 +344,21 @@ coder needs them.
 
    The reviewer reads the full changed files, not just the diff, and returns
    severity-ranked findings with file:line references.
+
+4. **Built-in security audit - `/security [target]`.** Runs the `security`
+   subagent on the whole repository by default, or on a path, diff/commit,
+   manifest, or URL:
+
+   ```
+   /security
+   /security src/tools
+   /security HEAD~3
+   /security package.json
+   ```
+
+   The auditor maps trust boundaries, traces untrusted input to dangerous
+   sinks, runs dependency/scanner checks, and reports CONFIRMED vs UNCONFIRMED
+   findings with file:line evidence, impact, and a concrete fix.
 
 ### Listing, configuring, and extending agents
 
@@ -431,7 +447,7 @@ LoomCode/
 │       ├── toolkit.ts        # Tool output formatting helpers
 │       ├── reports.ts        # /help, /status, /keybinds text
 │       ├── suite-home.ts     # Temp HOME for the interactive test suite
-│       ├── test-interactive.tsx  # 45 keyboard-interaction tests
+│       ├── test-interactive.tsx  # 46 keyboard-interaction tests
 │       ├── shell/
 │       │   ├── Boot.tsx      # Splash: anchored robot head, tagline, composer
 │       │   ├── LoomBar.tsx   # Composer + status rows

@@ -585,6 +585,7 @@ export const SLASH_LIST: SlashCmd[] = [
   { cmd: "resume", desc: "Resume the last session" },
   { cmd: "continue", desc: "Resume the last session" },
   { cmd: "review", desc: "Review changes", args: "[commit|branch|pr]" },
+  { cmd: "security", desc: "Security audit", args: "[path|commit|deps]" },
   { cmd: "update", desc: "Check npm for a newer version" },
 ];
 

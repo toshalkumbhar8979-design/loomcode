@@ -34,6 +34,7 @@ function mcpSpawnEnv(cfg) {
 const { loadServers } = require('./mcp-manager');
 
 let toolCachePromise = null;
+let toolCacheValue = null;
 
 // Kill the whole process tree. On Windows, spawn kill leaves grandchildren
 // (npx -> node) running as orphans that hold ports and memory. On POSIX the
@@ -233,14 +234,27 @@ async function callTool(server, toolName, input, opts = {}) {
 
 function clearCache() {
   toolCachePromise = null;
+  toolCacheValue = null;
 }
 
 // Kick off tool discovery in the background (spawning servers can take seconds
 // on first run). The first turn awaits it with a deadline via getAllToolDefinitions.
 function warm() {
   if (process.env.LOOM_MCP_NO_WARM) return Promise.resolve([]);
-  if (!toolCachePromise) toolCachePromise = getTools();
+  if (!toolCachePromise) {
+    toolCachePromise = getTools().then((tools) => {
+      toolCacheValue = tools;
+      return tools;
+    });
+  }
   return toolCachePromise;
+}
+
+// Synchronous view for hot paths: null until discovery finishes. Lets the
+// tool-schema builder skip the 2s first-turn wait on every later turn while
+// still picking up the result as soon as it lands.
+function peekCachedTools() {
+  return toolCacheValue;
 }
 
 function buildToolName(server, tool) {
@@ -251,4 +265,4 @@ function getCachedTools() {
   return warm();
 }
 
-module.exports = { getTools, getCachedTools, clearCache, buildToolName, callTool, warm, callRpc, killTree, buildMcpBaseEnv, mcpSpawnEnv };
+module.exports = { getTools, getCachedTools, peekCachedTools, clearCache, buildToolName, callTool, warm, callRpc, killTree, buildMcpBaseEnv, mcpSpawnEnv };

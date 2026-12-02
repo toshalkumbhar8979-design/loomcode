@@ -301,20 +301,28 @@ function debugCmd() {
 function editorCmd() {
   const path = require('path');
   const fs = require('fs');
-  const { execSync } = require('child_process');
+  const { spawn } = require('child_process');
   const { MEMORY_TEMPLATE } = require('./session');
   const loomMd = path.join(process.cwd(), 'LOOM.md');
   if (!fs.existsSync(loomMd)) {
     fs.writeFileSync(loomMd, MEMORY_TEMPLATE);
   }
+  if (process.env.LOOM_EDITOR_DRY_RUN === '1') {
+    return 'Would open LOOM.md in default editor (dry run).';
+  }
+  // Spawn argv directly (never through a shell): a project path containing
+  // quotes or shell metacharacters must not become a command injection.
   try {
+    let child;
     if (process.platform === 'win32') {
-      execSync('start "" "' + loomMd + '"', { stdio: 'ignore', windowsHide: true });
+      child = spawn('rundll32.exe', ['url.dll,FileProtocolHandler', loomMd], { detached: true, stdio: 'ignore', windowsHide: true });
     } else if (process.platform === 'darwin') {
-      execSync('open "' + loomMd + '"', { stdio: 'ignore' });
+      child = spawn('open', [loomMd], { detached: true, stdio: 'ignore' });
     } else {
-      execSync('xdg-open "' + loomMd + '"', { stdio: 'ignore' });
+      child = spawn('xdg-open', [loomMd], { detached: true, stdio: 'ignore' });
     }
+    child.on('error', () => {});
+    child.unref();
     return 'Opening LOOM.md in default editor...';
   } catch (e) {
     return 'Could not open editor: ' + e.message;

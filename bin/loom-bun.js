@@ -5,6 +5,12 @@ const path = require("path");
 const fs = require("fs");
 const { spawnSync } = require("child_process");
 
+const earlyArgs = process.argv.slice(2);
+if (earlyArgs.includes("--version") || earlyArgs.includes("-v")) {
+  console.log("loom-code v" + require("../package.json").version);
+  process.exit(0);
+}
+
 // The Solid JSX transform must register in Bun's preload phase, so the
 // preloads are passed as ABSOLUTE paths. That lets Bun start directly in the
 // user's project directory — the old "spawn at the package root, then chdir

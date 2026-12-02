@@ -3,11 +3,11 @@ const fsSync = require('fs');
 const path = require('path');
 const { execSync, spawn, spawnSync } = require('child_process');
 const { glob: globLib } = require('glob');
-const { commandRiskLabel } = require('../core/permissions');
+const { commandRiskLabel, realpathSafe } = require('../core/permissions');
 const { loadConfig } = require('../config/settings');
 const { withDeadline } = require('../core/deadline');
 const { buildRepoMap } = require('../core/repo-map');
-const dnsPromises = require('dns').promises;
+const { isPrivateAddress, urlIsPublic } = require('../core/net-guard');
 
 const defaultCwd = process.cwd();
 
@@ -645,74 +645,6 @@ function windowsShellCommand(command) {
   return out;
 }
 
-// ---------------------------------------------------------------------------
-// SSRF guard (webfetch)
-//
-// The agent model decides which URLs webfetch opens, and prompt-injected page
-// content can steer it toward "check http://169.254.169.254/latest/meta-data"
-// or "read localhost:5984/_config". Those must fail closed:
-//   - only http/https, never file:/ftp:/data: transport tricks
-//   - loopback, link-local (cloud metadata!), RFC1918 private ranges, CGNAT,
-//     IPv6 ULA/link-local and IPv4-mapped addresses are refused
-//   - hostnames are resolved BEFORE connecting so a DNS name pointing into
-//     internal space is caught (checking the literal hostname is not enough)
-//   - redirects are followed manually and every hop re-checked, because a
-//     public URL can bounce straight at an internal one
-// ---------------------------------------------------------------------------
-/**
- * True when an IPv4/IPv6 address string falls in a range the agent must never
- * fetch (loopback, link-local/metadata, private, CGNAT, malformed).
- * @param {string} ip
- * @returns {boolean}
- */
-function isPrivateAddress(ip) {
-  const s = String(ip || '').toLowerCase();
-  // IPv6 handling first: exact forms and prefix families we care about.
-  if (s.includes(':')) {
-    let bare = s.replace(/^\[|\]$/g, '');
-    if (bare === '::' || bare === '::1') return true;
-    const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/.exec(bare);
-    if (mapped) return isPrivateAddress(mapped[1]);
-    if (/^f[cd][0-9a-f]{2}:/.test(bare)) return true;      // fc00::/7 ULA
-    if (/^fe[89ab][0-9a-f]:/.test(bare)) return true;      // fe80::/10 link-local
-    if (/^2001:db8:/.test(bare)) return true;              // documentation
-    return false;
-  }
-  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(s);
-  if (!m) return false;
-  const o = m.slice(1).map(Number);
-  if (o.some((x) => x > 255)) return true;                 // malformed → refuse
-  const [a, b] = o;
-  return (
-    a === 0 ||                                             // this-network
-    a === 10 ||                                            // RFC1918
-    a === 127 ||                                           // loopback
-    (a === 100 && b >= 64 && b <= 127) ||                  // CGNAT 100.64/10
-    (a === 169 && b === 254) ||                            // link-local / metadata
-    (a === 172 && b >= 16 && b <= 31) ||                   // RFC1918
-    (a === 192 && b === 168)                               // RFC1918
-  );
-}
-
-/**
- * Resolve a URL's host and report whether every resolved address is public.
- * Unresolvable hosts fail closed (false).
- * @param {URL} u
- * @returns {Promise<boolean>}
- */
-async function urlIsPublic(u) {
-  const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  if (!host || host === 'localhost' || host.endsWith('.localhost')) return false;
-  if (isPrivateAddress(host)) return false;
-  let addrs;
-  try {
-    addrs = /** @type {{address: string}[]} */ (await dnsPromises.lookup(host, { all: true }));
-  } catch {
-    return false;
-  }
-  return addrs.length > 0 && addrs.every((a) => !isPrivateAddress(a.address));
-}
-
 const MODES = ['build', 'plan', 'chat'];
 
 // Tools that never mutate the filesystem/state — safe to expose in plan mode.
@@ -731,9 +663,9 @@ function sandboxRoots() {
 function pathAllowed(absPath) {
   const roots = sandboxRoots();
   if (!roots) return true;
-  const abs = path.resolve(absPath);
+  const abs = realpathSafe(absPath);
   return roots.some((r) => {
-    const root = path.resolve(r);
+    const root = realpathSafe(r);
     return abs === root || abs.startsWith(root + path.sep);
   });
 }
@@ -1843,31 +1775,49 @@ async function executeTool(toolName, params, mode = 'build', ctx = null) {
 }
 
 const baseDefsCache = { build: null, plan: null };
+let mcpDefsCache = null;
+let mcpDefsFingerprint = '';
+let mcpFirstWaitTimedOut = false;
+
+function mcpDefsFrom(servers, mcp) {
+  const out = [];
+  for (const s of servers || []) {
+    if (s.error) continue;
+    for (const t of s.tools || []) {
+      out.push({
+        name: mcp.buildToolName(s.server, t.name),
+        description: (t.description || ('MCP tool ' + t.name + ' from ' + s.server)).slice(0, 500),
+        input_schema: t.inputSchema || { type: 'object', properties: {} },
+      });
+    }
+  }
+  return out;
+}
+
 async function getAllToolDefinitions(mode = 'build') {
   if (mode === 'chat') return [];
-  // Tool schemas are static — build the base list once per mode.
+  // Tool schemas are static - build the base list once per mode.
   const base = baseDefsCache[mode] || (baseDefsCache[mode] = getToolDefinitions(mode));
   if (mode === 'plan') return base; // no MCP tools in plan mode (unknown side effects)
   try {
     const mcp = require('../mcp/mcp-client');
-    // Warm discovery started at session boot; wait at most 2s so the first
-    // turn never blocks on npx downloads, then proceed without MCP tools.
-    const servers = await Promise.race([
-      mcp.getCachedTools().catch(() => []),
-      new Promise(res => setTimeout(() => res(null), 2000)),
-    ]);
-    if (!servers || !servers.length) return base;
-    const mcpDefs = [];
-    for (const s of servers) {
-      if (s.error) continue;
-      for (const t of s.tools || []) {
-        mcpDefs.push({
-          name: mcp.buildToolName(s.server, t.name),
-          description: (t.description || ('MCP tool ' + t.name + ' from ' + s.server)).slice(0, 500),
-          input_schema: t.inputSchema || { type: 'object', properties: {} },
-        });
-      }
+    // Warm discovery started at session boot. Wait at most 2s on the first
+    // turn so it never blocks on npx downloads; after that timeout, never
+    // block a later turn again - use the resolved cache when it lands.
+    let servers = mcp.peekCachedTools();
+    if (servers == null && !mcpFirstWaitTimedOut) {
+      servers = await Promise.race([
+        mcp.getCachedTools().catch(() => []),
+        new Promise(res => setTimeout(() => res(null), 2000)),
+      ]);
+      if (servers == null) mcpFirstWaitTimedOut = true;
     }
+    if (!servers || !servers.length) return base;
+    const fingerprint = JSON.stringify(servers.map((s) => [s.server, (s.tools || []).map((t) => t.name)]));
+    if (mcpDefsCache && fingerprint === mcpDefsFingerprint) return base.concat(mcpDefsCache);
+    const mcpDefs = mcpDefsFrom(servers, mcp);
+    mcpDefsCache = mcpDefs;
+    mcpDefsFingerprint = fingerprint;
     return base.concat(mcpDefs);
   } catch (e) {
     return base;
