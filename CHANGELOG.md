@@ -4,6 +4,39 @@ All notable changes to **Loom Code** are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.4] - 2026-12-02
+
+### Added
+- **Built-in security audit - `/security [target]`.** Runs a dedicated
+  `security` subagent on the whole repository by default, or on a path,
+  diff/commit, manifest, or URL. The auditor maps trust boundaries, traces
+  untrusted input to dangerous sinks, runs dependency/scanner checks, and
+  reports CONFIRMED vs UNCONFIRMED findings with file:line evidence, impact,
+  and a concrete fix.
+
+### Security
+- **Browser tool SSRF guard.** Navigation and every in-page HTTP(S) request are
+  now checked against private, loopback, link-local, and metadata ranges before
+  Chromium can reach them. The same shared guard now backs `webfetch`.
+- **Symlink-aware permission checks.** `read`/`edit`/`write`/`glob`/`grep`
+  paths are canonicalized with `realpath` before matching deny rules and
+  sandbox/external-directory boundaries, closing prefix-only escapes.
+- **Editor launch no longer builds a shell string.** `LOOM.md` is opened with
+  direct argv spawning, removing command-injection risk from the editor path.
+- **Dependency audit is clean.** Updated `glob`, `seroval`, `seroval-plugins`,
+  and overrode `ws` so `npm audit --omit=dev` reports zero vulnerabilities.
+
+### Changed
+- **MCP tool discovery no longer adds a 2-second wait to every turn.** Resolved
+  MCP tool schemas are cached; only the first turn waits briefly for a slow
+  server, and later turns use cached definitions or the base toolset.
+- **`--version` exits before loading the CLI/TUI.** Node and Bun entry points
+  now answer version checks without starting the app or update machinery.
+
+### Tests
+- 46 interactive TUI tests, 389 unit tests (2 skipped) across 35 files, and the
+  full 8-scenario offline harness pass.
+
 ## [1.8.3] - 2026-12-01
 
 ### Fixed
