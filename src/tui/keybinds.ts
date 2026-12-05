@@ -48,7 +48,7 @@ export const KB_ACTIONS: KeybindAction[] = [
   // â”€â”€ Prompt input (readline-style editing) â”€â”€
   { action: "input_submit", desc: "Submit the prompt", def: "return", opencode: "input_submit,prompt_submit" },
   { action: "input_newline", desc: "Insert a newline", def: "shift+return", opencode: "input_newline" },
-  { action: "input_paste", desc: "Paste (the terminal handles it)", def: "ctrl+v", opencode: "input_paste" },
+  { action: "input_paste", desc: "Paste text or attach clipboard images/files", def: "ctrl+v,alt+v", opencode: "input_paste" },
   { action: "input_select_all", desc: "Select the whole draft", def: "ctrl+a", opencode: "input_select_all" },
   { action: "input_move_left", desc: "Move the caret left", def: "left", opencode: "input_move_left" },
   { action: "input_move_right", desc: "Move the caret right", def: "right", opencode: "input_move_right" },

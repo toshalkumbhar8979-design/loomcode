@@ -2,6 +2,7 @@ const crypto = require('crypto');
 const { ensureFreshAuth, credentialFor, isChatGPT } = require('../auth');
 const { decodeJwt } = require('../auth/oauth');
 const { wrapErr, withTimeout, isAbortError } = require('./openai-compat');
+const { imageDataUrl, fileTextBlock } = require('../core/attachments');
 
 const DEFAULT_BASE_URL = 'https://chatgpt.com/backend-api/codex';
 const SESSION_ID = crypto.randomUUID();
@@ -29,6 +30,24 @@ function textFromContent(content) {
   }
   if (content === undefined || content === null) return '';
   return String(content);
+}
+
+function userContent(m) {
+  const parts = [];
+  const text = textFromContent(m.content);
+  if (text) parts.push({ type: 'input_text', text });
+  const atts = Array.isArray(m.attachments) ? m.attachments.filter(Boolean) : [];
+  for (const att of atts) {
+    if (att.kind === 'image') {
+      const url = imageDataUrl(att);
+      if (url) parts.push({ type: 'input_image', image_url: url });
+      else parts.push({ type: 'input_text', text: '[Attached image unavailable: ' + (att.name || att.path || 'image') + ']' });
+      continue;
+    }
+    parts.push({ type: 'input_text', text: fileTextBlock(att) });
+  }
+  if (!parts.length) parts.push({ type: 'input_text', text: '' });
+  return parts;
 }
 
 function formatInput(messages) {
@@ -67,7 +86,7 @@ function formatInput(messages) {
     input.push({
       type: 'message',
       role: 'user',
-      content: [{ type: 'input_text', text: textFromContent(m.content) }],
+      content: userContent(m),
     });
   }
   return input;

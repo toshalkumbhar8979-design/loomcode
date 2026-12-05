@@ -25,6 +25,26 @@ export const [autoPerm, setAutoPerm] = createSignal(false);
 // ─── Chat state ───
 export const [messages, setMessages] = createSignal<any[]>([]);
 export const [input, setInput] = createSignal("");
+export const [attachments, setAttachments] = createSignal<any[]>([]);
+export function addAttachments(list: any[]) {
+  if (!Array.isArray(list) || !list.length) return;
+  setAttachments((prev) => {
+    const seen = new Set(prev.map((a) => a && (a.id || a.path || a.name)));
+    const next = prev.slice();
+    for (const a of list) {
+      if (!a) continue;
+      const key = a.id || a.path || a.name;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      next.push(a);
+    }
+    return next.slice(-8);
+  });
+}
+export function removeAttachment(id: string) {
+  setAttachments((prev) => prev.filter((a) => (a && (a.id || a.path || a.name)) !== id));
+}
+export function clearAttachments() { setAttachments([]); }
 export const [thinking, setThinking] = createSignal(false);
 export const [thinkStart, setThinkStart] = createSignal<number | null>(null);
 // Index (into messages()) of the user bubble whose collapsed preview is
@@ -403,10 +423,14 @@ export function toggleVim(): boolean {
 
 // ─── Queued drafts ───
 // Messages typed while a turn runs are queued (claude-style) and flushed
-// FIFO when the turn ends. Plain strings; submitted verbatim.
-export const [queuedDrafts, setQueuedDrafts] = createSignal<string[]>([]);
-export function queueDraft(text: string): void { setQueuedDrafts(q => q.concat(text)); }
-export function dequeueDraft(): string | null {
+// FIFO when the turn ends. Attachments travel with the text so an image pasted
+// during a running turn is not lost.
+export type QueuedDraft = { text: string; attachments: any[] };
+export const [queuedDrafts, setQueuedDrafts] = createSignal<QueuedDraft[]>([]);
+export function queueDraft(text: string, attachments: any[] = []): void {
+  setQueuedDrafts(q => q.concat({ text, attachments: Array.isArray(attachments) ? attachments.slice() : [] }));
+}
+export function dequeueDraft(): QueuedDraft | null {
   const q = queuedDrafts();
   if (!q.length) return null;
   setQueuedDrafts(q.slice(1));
@@ -536,18 +560,18 @@ export function wireTodoEvents() {
 // extra word adds clutter. Syntax lives in `args` and shows up in /help,
 // NOT in the popup. Aliases keep their handlers but stay out of the list:
 //   /model → /models · /thinking + /details → /settings · /rewind → /restore
-export interface SlashCmd { cmd: string; desc: string; args?: string; }
+export interface SlashCmd { cmd: string; desc: string; args?: string; featured?: boolean; }
 
 export const SLASH_LIST: SlashCmd[] = [
-  { cmd: "help", desc: "Show help" },
-  { cmd: "agents", desc: "List agents" },
+  { cmd: "help", desc: "Show help", featured: true },
+  { cmd: "agents", desc: "List agents", featured: true },
   { cmd: "build", desc: "Build mode — full tools" },
   { cmd: "plan", desc: "Plan mode — read only" },
   { cmd: "chat", desc: "Chat mode — no tools" },
-  { cmd: "connect", desc: "Connect a provider" },
+  { cmd: "connect", desc: "Connect a provider", featured: true },
   { cmd: "key", desc: "Edit API key" },
   { cmd: "baseurl", desc: "Set provider base URL" },
-  { cmd: "models", desc: "Model picker" },
+  { cmd: "models", desc: "Model picker", featured: true },
   { cmd: "providers", desc: "List providers" },
   { cmd: "status", desc: "Connection status" },
   { cmd: "usage", desc: "Token usage & billing" },
@@ -555,15 +579,15 @@ export const SLASH_LIST: SlashCmd[] = [
   { cmd: "new", desc: "New session" },
   { cmd: "clear", desc: "Clear the chat" },
   { cmd: "restore", desc: "Restore earlier state" },
-  { cmd: "settings", desc: "Settings — details and thinking" },
-  { cmd: "sessions", desc: "Browse saved sessions" },
+  { cmd: "settings", featured: true, desc: "Settings — details and thinking" },
+  { cmd: "sessions", desc: "Browse saved sessions", featured: true },
   { cmd: "theme", desc: "Switch UI theme" },
   { cmd: "graph", desc: "Memory graph" },
   { cmd: "skills", desc: "Manage skills", args: "install <dir|git> | remove <name>" },
   { cmd: "mcp", desc: "Manage MCP servers", args: "add <name> <cmd> | remove | toggle" },
   { cmd: "connectors", desc: "Manage connectors", args: "add <preset|spec> | remove | toggle" },
   { cmd: "permissions", desc: "Permission rules", args: "reset | auto" },
-  { cmd: "exit", desc: "Quit Loom Code" },
+  { cmd: "exit", desc: "Quit Loom Code", featured: true },
   // Newer commands sit at the END so early rows (help/connect/…) keep their
   // popup positions — the interactive suite and muscle memory rely on it.
   { cmd: "subagents", desc: "Subagent runs" },
@@ -584,9 +608,9 @@ export const SLASH_LIST: SlashCmd[] = [
   { cmd: "export", desc: "Export chat as markdown" },
   { cmd: "resume", desc: "Resume the last session" },
   { cmd: "continue", desc: "Resume the last session" },
-  { cmd: "review", desc: "Review changes", args: "[commit|branch|pr]" },
-  { cmd: "security", desc: "Security audit", args: "[path|commit|deps]" },
-  { cmd: "update", desc: "Check npm for a newer version" },
+  { cmd: "review", desc: "Review changes", args: "[commit|branch|pr]", featured: true },
+  { cmd: "security", desc: "Security audit", args: "[path|commit|deps]", featured: true },
+  { cmd: "update", desc: "Check npm for a newer version", featured: true },
 ];
 
 // ─── TUI prefs ───

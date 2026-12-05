@@ -58,6 +58,15 @@ test("saveSession: round trip preserves toolCallId + toolCalls (resume wire form
   expect(back.messages[2].toolCallId).toBe("x");
 });
 
+test("saveSession: attachments survive the JSONL round trip", () => {
+  const attachments = [{ id: "img1", kind: "image", name: "shot.png", mimeType: "image/png", path: "C:/tmp/shot.png", size: 12 }];
+  store.saveSession(fakeSession({
+    messages: [{ role: "user", content: "look", attachments }, { role: "assistant", content: "ok" }],
+  }));
+  const back = store.loadSession("t-1");
+  expect(back.messages[0].attachments).toEqual(attachments);
+});
+
 test("saveSession: generates an id when missing", () => {
   const { id } = store.saveSession(fakeSession({ conversationId: undefined }));
   expect(id).toBeTypeOf("string");

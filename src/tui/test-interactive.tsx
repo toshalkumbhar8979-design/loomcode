@@ -21,7 +21,9 @@ import {
   showToolDetails, setShowToolDetails, showThinking, setShowThinking,
   permission, requestPermission, toasts, setSuggestions, setAutoKind, setAutoIndex,
   setUserExpandedIdx, vimMode, vimNormal, autoPerm, pointer,
+  attachments, setAttachments, clearAttachments,
 } from "./store.ts";
+import { setClipboardImageReaderForTest } from "./clipboard.ts";
 import { palette, setTheme, themeName, themeOptions, THEMES, WORDMARK, SPLASH_ART, ROBOT_FRAMES, VERSION } from "./design.ts";
 
 const strip = (s: string) => s.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, "").replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "");
@@ -120,6 +122,7 @@ function resetUi() {
   setShowToolDetails(true);
   setShowThinking(true);
   setUserExpandedIdx(null);
+  clearAttachments();
   closeModal();
   setInputMode("build");
   getSession().setMode("build");
@@ -190,7 +193,9 @@ await sleep(400);
 // Deterministic turn engine: never hit a real provider.
 const sessMock = getSession();
 const realSendAll = sessMock.sendUserMessage;
-sessMock.sendUserMessage = function(text: string, callbacks: any) {
+let lastSendOpts: any = null;
+sessMock.sendUserMessage = function(text: string, callbacks: any, opts?: any) {
+  lastSendOpts = opts || null;
   this.interrupted = false;
   this.addMessage({ role: "user", content: text });
   this.turnCount++;
@@ -205,6 +210,8 @@ header("2: slash popup opens");
   setup.mockInput.typeText("/");
   await sleep(180);
   console.assert(suggestions().length > 0 && autoKind() === "slash", "FAIL: slash autocomplete did not populate");
+  console.assert(suggestions().length <= 10, "FAIL: empty slash popup should stay curated, got " + suggestions().length);
+  console.assert(!suggestions().some(s => s.label === "/sandbox"), "FAIL: curated popup leaked /sandbox");
   const f = await waitForFrame(x => x.includes("/help"), "slash popup rows");
   console.assert(f.includes("/help"), "FAIL: /help row missing");
   ok("slash popup");
@@ -220,6 +227,10 @@ header("3: slash popup filters");
   console.assert(input() === "/com", "FAIL: input mismatch, got " + JSON.stringify(input()));
   console.assert(suggestions().length > 0, "FAIL: no filtered suggestions");
   console.assert(suggestions().every(s => s.label.startsWith("/com")), "FAIL: filter leaked non-matching rows");
+  resetUi();
+  setup.mockInput.typeText("/san");
+  await sleep(160);
+  console.assert(suggestions().some(s => s.label === "/sandbox"), "FAIL: typed search should reveal non-featured commands");
   ok("popup filters");
 }
 
@@ -871,8 +882,8 @@ header("45: update streams npm output and offers restart");
   const isWin = process.platform === "win32";
   const fakeNpm = path.join(fakeDir, isWin ? "npm.cmd" : "npm");
   const fakeBody = isWin
-    ? "@echo off\r\necho fake npm start\r\necho changed 1 package\r\nexit /b 0\r\n"
-    : "#!/bin/sh\necho fake npm start\necho changed 1 package\nexit 0\n";
+    ? "@echo off\r\necho fake npm start\r\nping -n 2 127.0.0.1 >nul\r\necho changed 1 package\r\nexit /b 0\r\n"
+    : "#!/bin/sh\necho fake npm start\nsleep 1\necho changed 1 package\nexit 0\n";
   fs.writeFileSync(fakeNpm, fakeBody, "utf8");
   if (!isWin) fs.chmodSync(fakeNpm, 0o755);
   const prevPath = process.env.PATH;
@@ -887,7 +898,9 @@ header("45: update streams npm output and offers restart");
   try {
     await waitForFrame(x => x.includes("Update available"), "update prompt for live run");
     setup.mockInput.typeText("1");
-    const f = await waitForFrame(x => x.includes("Update installed") && x.includes("Restart loom now"), "update completion");
+    const live = await waitForFrame(x => x.includes("Updating loomcode") && x.includes("fake npm start"), "live npm output");
+    console.assert(live.includes("fake npm start"), "FAIL: npm output should appear while the install is still running");
+    const f = await waitForFrame(x => x.includes("Update installed") && x.includes("Restart loomcode now"), "update completion");
     console.assert(f.includes("fake npm start") || f.includes("changed 1 package"), "FAIL: npm output should stream into the prompt");
     setup.mockInput.typeText("2");
     await waitFor(() => !modal(), "close completed update prompt");
@@ -919,6 +932,84 @@ header("46: /security runs the security agent with the audit prompt");
   console.assert(sent.includes("CONFIRMED"), "FAIL: security prompt should require evidence classification");
   console.assert(!sent.includes("$ARGUMENTS"), "FAIL: security prompt left $ARGUMENTS unsubstituted");
   ok("security command");
+}
+
+header("47: file attachments render, submit, and clear");
+{
+  resetUi();
+  const att = [{ id: "file-test", kind: "file", name: "note.txt", mimeType: "text/plain", size: 2048, path: path.join(os.tmpdir(), "note.txt") }];
+  setAttachments(att);
+  setDraft("describe this");
+  const f = await waitForFrame(x => x.includes("[file] note.txt"), "attachment chip");
+  console.assert(f.includes("[file] note.txt"), "FAIL: composer should show file attachment chips");
+  setup.mockInput.pressEnter();
+  await waitFor(() => !thinking() && messages().some(m => m.role === "user" && m.content === "describe this"), "attachment turn");
+  const user = messages().find(m => m.role === "user" && m.content === "describe this");
+  console.assert(user?.attachments?.length === 1, "FAIL: user bubble should keep its attachment");
+  console.assert(lastSendOpts?.attachments?.[0]?.id === "file-test", "FAIL: session should receive attachments");
+  console.assert(attachments().length === 0, "FAIL: submitted attachments should clear");
+  ok("file attachment composer + submit");
+}
+
+header("48: clipboard images insert inline [ image N ] tokens");
+{
+  resetUi();
+  let reads = 0;
+  setClipboardImageReaderForTest(async () => {
+    reads++;
+    return {
+      id: "clip-" + reads,
+      kind: "image",
+      name: "pasted-image-" + reads + ".png",
+      mimeType: "image/png",
+      size: 2048,
+      path: path.join(os.tmpdir(), "pasted-image-" + reads + ".png"),
+    };
+  });
+  const gate = requestPermission("bash", "echo gate", "Run echo");
+  await waitForFrame(x => x.includes("Permission needed"), "permission gate before paste");
+  setup.mockInput.pressKey("v", { ctrl: true });
+  await waitFor(() => attachments().length === 1 && input().includes("[ image 1 ]"), "paste while permission is open");
+  console.assert(input() === "[ image 1 ] ", "FAIL: ctrl+v should work while the permission gate is open");
+  setup.mockInput.pressEscape();
+  const gateResult = await gate;
+  console.assert(gateResult.approved === false, "FAIL: escape should still deny the gate");
+  await waitFor(() => !permission(), "permission gate closed after paste");
+  resetUi();
+  setup.mockInput.typeText("before ");
+  setup.mockInput.pressKey("v", { ctrl: true });
+  await waitFor(() => attachments().length === 1 && input().includes("[ image 1 ]"), "first clipboard image");
+  console.assert(input() === "before [ image 1 ] ", "FAIL: first image should insert [ image 1 ] at the cursor");
+  setup.mockInput.pressKey("v", { ctrl: true });
+  await waitFor(() => attachments().length === 2 && input().includes("[ image 2 ]"), "second clipboard image");
+  console.assert(input() === "before [ image 1 ] [ image 2 ] ", "FAIL: second image should insert [ image 2 ] after the first");
+  setup.mockInput.typeText("after");
+  console.assert(input() === "before [ image 1 ] [ image 2 ] after", "FAIL: typing should continue after image tokens");
+  setup.mockInput.pressEnter();
+  await waitFor(() => messages().some(m => m.role === "user" && String(m.content).includes("[ image 2 ] after")), "image token turn");
+  const user = messages().find(m => m.role === "user" && String(m.content).includes("[ image 2 ] after"));
+  console.assert(user?.attachments?.length === 2, "FAIL: both clipboard images should stay on the user row");
+  console.assert(lastSendOpts?.attachments?.length === 2, "FAIL: both clipboard images should be sent");
+  console.assert(attachments().length === 0, "FAIL: image attachments should clear after submit");
+  const frame = await waitForFrame(x => x.includes("[ image 2 ] after"), "image token in transcript");
+  console.assert(frame.includes("[ image 1 ]") && frame.includes("[ image 2 ]"), "FAIL: transcript should render both image tokens");
+  setClipboardImageReaderForTest(null);
+  ok("clipboard image tokens + submit");
+}
+
+header("49: file tokens are inline entities and backspace removes the whole token");
+{
+  resetUi();
+  const file = path.join(process.env.LOOM_CONFIG_DIR || os.tmpdir(), "note.txt");
+  fs.writeFileSync(file, "hello from a pasted file\n");
+  await setup.mockInput.pasteBracketedText(file);
+  await waitFor(() => attachments().length === 1 && input().includes("[ file 1: note.txt ]"), "file token");
+  console.assert(input() === "[ file 1: note.txt ] ", "FAIL: file path paste should insert a file token");
+  setup.mockInput.pressBackspace();
+  await waitFor(() => input() === "" && attachments().length === 0, "atomic file token backspace");
+  console.assert(input() === "", "FAIL: backspace should remove the whole file token");
+  console.assert(attachments().length === 0, "FAIL: deleting a file token should remove its attachment");
+  ok("file token + atomic backspace");
 }
 
 console.log("");

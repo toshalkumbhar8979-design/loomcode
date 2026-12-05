@@ -1452,7 +1452,7 @@ const TOOLS = {
   },
   task: {
     name: 'task',
-    description: 'Delegate a self-contained subtask to a subagent that runs fully autonomously and returns its final answer. Use when a piece of work can run independently (parallelizable), needs a focused toolset, or benefits from a different model. Pick the smallest suitable agent (see the agent param). Pass a COMPLETE, self-contained instruction: the goal, relevant file paths, and exactly what to return. The subagent may run tools autonomously; fold its findings into your own answer afterwards. Set worktree:true for a coding delegation that should not touch the main checkout.',
+    description: 'Delegate a self-contained subtask to a subagent that runs fully autonomously and returns its final answer. Use when a piece of work can run independently (parallelizable), needs a focused toolset, or benefits from a different model. Pick the smallest suitable agent (see the agent param). Pass a COMPLETE, self-contained instruction: the goal, relevant file paths, and exactly what to return. The subagent may run tools autonomously; fold its findings into your own answer afterwards. Set worktree:true for a coding delegation that should not touch the main checkout. The security agent is manual-only: never delegate to it here; security audits run only when the user asks via /security or @security.',
     parameters: {
       prompt: { type: 'string', required: true, description: 'Complete instructions for the subagent — goal, relevant file paths, and the exact output to return' },
       agent: { type: 'string', required: false, description: 'Subagent id: general (default), explore, scout, research, architect, coder, reviewer, tester, web, or a custom configured agent' },
@@ -1482,7 +1482,7 @@ const TOOLS = {
   },
   spawn_agents: {
     name: 'spawn_agents',
-    description: 'Fan out a batch of independent subtasks to subagents that run CONCURRENTLY and return their reports together. Use this instead of sequential task calls whenever you can split work into 2+ independent packages (explore separate areas, review separate modules, test separate features). Each task is fully autonomous. Keep each prompt complete and self-contained: goal, file paths, and exactly what to return. Prefer explore for read-only investigation, coder for isolated implementation, reviewer/tester for verification. For parallel coders that edit files, set worktree:true on each coding task; each returns a patch you can review and apply.',
+    description: 'Fan out a batch of independent subtasks to subagents that run CONCURRENTLY and return their reports together. Use this instead of sequential task calls whenever you can split work into 2+ independent packages (explore separate areas, review separate modules, test separate features). Each task is fully autonomous. Keep each prompt complete and self-contained: goal, file paths, and exactly what to return. Prefer explore for read-only investigation, coder for isolated implementation, reviewer/tester for verification. For parallel coders that edit files, set worktree:true on each coding task; each returns a patch you can review and apply. The security agent is manual-only: never include it in a batch; security audits run only when the user asks via /security or @security.',
     parameters: {
       tasks: {
         type: 'array',

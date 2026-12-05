@@ -59,6 +59,38 @@ const TOOL_AGE_TAIL = 400;
 const TOOL_AGE_RECENT = 12;
 const TOOL_RESULT_CACHE_MAX = 200;
 
+// Context accounting and history aging run after every model/tool step. Cache
+// the expensive per-message work by object identity: messages are append-only
+// in memory (a changed row is replaced with a new object), so a WeakMap entry
+// is naturally invalidated and cannot leak across sessions.
+/** @type {WeakMap<object, {source: any, toolCalls: any, chars: number}>} */
+const MESSAGE_CHAR_CACHE = new WeakMap();
+/** @type {WeakMap<object, {source: any, aged: any}>} */
+const AGED_TOOL_CACHE = new WeakMap();
+
+function messageChars(m) {
+  const cached = MESSAGE_CHAR_CACHE.get(m);
+  if (cached && cached.source === m.content && cached.toolCalls === m.toolCalls) return cached.chars;
+  let chars = String(m.content || '').length;
+  for (const tc of m.toolCalls || []) chars += JSON.stringify(tc.input || {}).length;
+  MESSAGE_CHAR_CACHE.set(m, { source: m.content, toolCalls: m.toolCalls, chars });
+  return chars;
+}
+
+function agedToolMessage(m) {
+  const cached = AGED_TOOL_CACHE.get(m);
+  if (cached && cached.source === m.content) return cached.aged;
+  const text = typeof m.content === 'string' ? m.content : (m.content == null ? '' : JSON.stringify(m.content));
+  const aged = text.length <= TOOL_AGE_HEAD + TOOL_AGE_TAIL + 60
+    ? m
+    : Object.assign({}, m, {
+        content: text.slice(0, TOOL_AGE_HEAD) + '\n[\u2026older tool result elided \u2014 re-read the file if still needed\u2026]\n' + text.slice(-TOOL_AGE_TAIL),
+        _aged: true,
+      });
+  AGED_TOOL_CACHE.set(m, { source: m.content, aged });
+  return aged;
+}
+
 // Run an async mapper over items with a bounded number of in-flight calls.
 // The model may emit dozens of independent tool calls in one step; an
 // unbounded Promise.all would launch every subagent/bash process at once.
@@ -527,15 +559,20 @@ ${this.mode === 'build' ? `- You have all tools available: read, write, edit, ba
   ageHistory(messages) {
     if (!messages || messages.length <= TOOL_AGE_RECENT) return messages;
     const cutoff = messages.length - TOOL_AGE_RECENT;
-    return messages.map((m, i) => {
-      if (i >= cutoff || m.role !== 'tool') return m;
-      const text = typeof m.content === 'string' ? m.content : (m.content == null ? '' : JSON.stringify(m.content));
-      if (text.length <= TOOL_AGE_HEAD + TOOL_AGE_TAIL + 60) return m;
-      return Object.assign({}, m, {
-        content: text.slice(0, TOOL_AGE_HEAD) + '\n[…older tool result elided — re-read the file if still needed…]\n' + text.slice(-TOOL_AGE_TAIL),
-        _aged: true,
-      });
-    });
+    // Most calls age nothing (only the last 12 messages are recent, but many
+    // sessions have fewer than 12 old tool rows). Return the original array
+    // untouched unless something actually changed; the previous map() copied
+    // the whole transcript on every model call.
+    let out = messages;
+    for (let i = 0; i < cutoff; i++) {
+      const m = messages[i];
+      if (!m || m.role !== 'tool') continue;
+      const aged = agedToolMessage(m);
+      if (aged === m) continue;
+      if (out === messages) out = messages.slice();
+      out[i] = aged;
+    }
+    return out;
   }
 
   _toolResultKey(tc) {
@@ -668,7 +705,10 @@ ${this.mode === 'build' ? `- You have all tools available: read, write, edit, ba
     const turnId = ++this.turnCount;
     this._currentTurnId = turnId;
     this._forceToolChoice = null;
-    this.addMessage({ role: 'user', content: text, turnId });
+    const atts = Array.isArray(opts.attachments) ? opts.attachments.filter(Boolean) : [];
+    const userRow = /** @type {any} */ ({ role: 'user', content: text, turnId });
+    if (atts.length) userRow.attachments = atts;
+    this.addMessage(userRow);
     this._turnActive = true;
     const turnAgent = this.agent?.id || null;
     emit('turn:start', { text, agent: turnAgent });
@@ -776,10 +816,7 @@ ${this.mode === 'build' ? `- You have all tools available: read, write, edit, ba
   // thousands of tokens that a messages-only estimate ignores.
   estimateTokens() {
     let chars = 0;
-    for (const m of this.messages) {
-      chars += String(m.content || '').length;
-      for (const tc of m.toolCalls || []) chars += JSON.stringify(tc.input || {}).length;
-    }
+    for (const m of this.messages) chars += messageChars(m);
     chars += String(this.systemPrompt || '').length;
     chars += this._toolSchemaChars || 0;
     // Per-turn system-prompt suffixes (agent/primary/sandbox) + the skill

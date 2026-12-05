@@ -1,6 +1,25 @@
 /** @type {typeof import('openai').default} */
 const OpenAI = /** @type {any} */ (require('openai'));
 const { getBaseUrl } = require('../config/settings');
+const { imageDataUrl, fileTextBlock } = require('../core/attachments');
+
+function formatContent(m) {
+  const atts = Array.isArray(m.attachments) ? m.attachments.filter(Boolean) : [];
+  if (!atts.length) return m.content || '';
+  const parts = [];
+  if (Array.isArray(m.content)) parts.push(...m.content);
+  else if (m.content) parts.push({ type: 'text', text: String(m.content) });
+  for (const att of atts) {
+    if (att.kind === 'image') {
+      const url = imageDataUrl(att);
+      if (url) parts.push({ type: 'image_url', image_url: { url } });
+      else parts.push({ type: 'text', text: '[Attached image unavailable: ' + (att.name || att.path || 'image') + ']' });
+      continue;
+    }
+    parts.push({ type: 'text', text: fileTextBlock(att) });
+  }
+  return parts;
+}
 
 function formatMessages(messages, options) {
   const out = [];
@@ -16,7 +35,7 @@ function formatMessages(messages, options) {
       if (tcid) out.push({ role: 'tool', tool_call_id: tcid, content: String(m.content) });
       continue;
     }
-    const msg = { role: m.role, content: m.content || '' };
+    const msg = { role: m.role, content: formatContent(m) };
     const calls = m.toolCalls || m.tool_calls;
     if (calls && calls.length) {
       msg.tool_calls = calls.map(tc => ({

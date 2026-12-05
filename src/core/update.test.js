@@ -84,13 +84,63 @@ test("checkForUpdate returns structured info and bypasses the daily throttle", a
     latest: "99.0.0",
     name: pkg.name,
     command: "npm install -g " + pkg.name + "@latest",
+    spec: pkg.name + "@latest",
+    source: "npm",
   });
+});
+
+test("forced checks retry a transient registry failure", async () => {
+  let calls = 0;
+  const fetchImpl = async () => {
+    calls++;
+    if (calls === 1) throw new Error("temporary network failure");
+    return { ok: true, json: async () => ({ version: "99.0.0" }) };
+  };
+  const info = await checkForUpdate({ force: true, fetchImpl });
+  expect(calls).toBe(2);
+  expect(info?.latest).toBe("99.0.0");
+});
+
+test("update probes bypass HTTP caches", async () => {
+  let seen = null;
+  const fetchImpl = async (_url, init) => {
+    seen = init;
+    return { ok: true, json: async () => ({ version: "99.0.0" }) };
+  };
+  await checkForUpdate({ force: true, fetchImpl });
+  expect(seen?.headers?.["cache-control"]).toBe("no-cache");
 });
 
 test("checkForUpdate stays silent when the registry has no newer version", async () => {
   const pkg = require("../../package.json");
   const fetchImpl = async () => ({ ok: true, json: async () => ({ version: pkg.version }) });
   expect(await checkForUpdate({ force: true, fetchImpl })).toBe(null);
+});
+
+test("GitHub tags provide a fallback when npm is behind", async () => {
+  const pkg = require("../../package.json");
+  const fetchImpl = async (url) => {
+    if (String(url).includes("registry.npmjs.org")) {
+      return { ok: true, json: async () => ({ version: pkg.version }) };
+    }
+    return { ok: true, json: async () => [{ name: "v1.2.0" }, { name: "v99.0.0" }, { name: "v98.0.0" }] };
+  };
+  const info = await checkForUpdate({ force: true, github: true, fetchImpl });
+  expect(info?.latest).toBe("99.0.0");
+  expect(info?.source).toBe("github");
+  expect(info?.spec).toContain("/archive/refs/tags/v99.0.0.tar.gz");
+  expect(info?.command).toBe("npm install -g " + info?.spec);
+});
+
+test("GitHub fallback stays silent when no tag is newer", async () => {
+  const pkg = require("../../package.json");
+  const fetchImpl = async (url) => {
+    if (String(url).includes("registry.npmjs.org")) {
+      return { ok: true, json: async () => ({ version: pkg.version }) };
+    }
+    return { ok: true, json: async () => [{ name: "v0.0.1" }] };
+  };
+  expect(await checkForUpdate({ force: true, github: true, fetchImpl })).toBe(null);
 });
 
 test("ignoreDisabled lets the manual update command bypass the opt-out", async () => {

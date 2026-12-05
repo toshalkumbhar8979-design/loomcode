@@ -8,11 +8,14 @@ import {
   input, cursor, selStart, selEnd, clearSelection, setCursor,
   suggestions, autoKind, autoIndex, selectSuggestionAt, pickSuggestionAt, windowFor, moveSuggestionIndex,
   pastedAt, thinking, vimMode, vimNormal, autoPerm, inputMode, sessionUsage, modelName, providerName,
-  providerKeyOk, queuedDrafts,
+  providerKeyOk, queuedDrafts, attachments,
 } from "../store.ts";
+import { attachmentLabel } from "../../core/attachments.js";
+import { attachmentTokens } from "../tokens.ts";
 import { formatUsd } from "../../core/usage.js";
 
 const ui = palette();
+const tokenColor = (kind: string) => (kind === "image" ? ui.primary : ui.secondary);
 
 export const MODE_NAMES: Record<string, string> = { build: "Act", plan: "Plan", chat: "Chat" };
 export const MODE_HINTS: Record<string, string> = { build: "all tools", plan: "read-only", chat: "no tools" };
@@ -127,6 +130,8 @@ export function LoomBar(props: { splash?: boolean }) {
     return Math.max(MIN_INPUT_HEIGHT, Math.min(capH, MAX_INPUT_HEIGHT, 2 + l));
   });
 
+  const fileAttachments = () => attachments().filter((a: any) => a && a.kind !== "image" && !a.placeholder);
+
   const usage = () => {
     const sess = sessionUsage();
     const pct = Math.max(0, Math.min(100, Math.round(sess.pct)));
@@ -209,10 +214,19 @@ export function LoomBar(props: { splash?: boolean }) {
               </box>
             );
           }}</For>
+          <Show when={autoKind() === "slash" && input().trim() === "/"}>
+            <text fg={ui.fgMuted}>{"  type a letter to search all commands"}</text>
+          </Show>
           <Show when={autoKind() !== "slash"}>
             <text fg={ui.fgMuted}>{"  ↑↓ nav  tab/enter pick  wheel/click  esc close" + rangeHint(winStartIdx(), winTotal())}</text>
           </Show>
         </box>
+      </Show>
+
+      <Show when={fileAttachments().length > 0}>
+        <text fg={ui.secondary} paddingX={1} height={1} flexShrink={0}>
+          {fileAttachments().map((a: any) => attachmentLabel(a)).join("  ") + "  (esc clears)"}
+        </text>
       </Show>
 
       <box width={props.splash ? splashW() : undefined} flexDirection="column" flexShrink={0}>
@@ -249,15 +263,18 @@ export function LoomBar(props: { splash?: boolean }) {
             const ss = selStart();
             const se = selEnd();
             const hasSel = ss >= 0 && se > ss;
+            const toks = attachmentTokens(v);
             const pts = Array.from(new Set(
-              [0, p, Math.min(p + 1, v.length), hasSel ? ss : -1, hasSel ? se : -1, v.length]
+              [0, p, Math.min(p + 1, v.length), hasSel ? ss : -1, hasSel ? se : -1, v.length,
+                ...toks.flatMap((t) => [t.start, t.end])]
                 .filter(x => x >= 0 && x <= v.length)
             )).sort((a: number, b: number) => a - b);
-            const segs: Array<{ text: string; sel: boolean }> = [];
+            const segs: Array<{ text: string; sel: boolean; token?: string }> = [];
             for (let i = 0; i < pts.length - 1; i++) {
               const a = pts[i], b = pts[i + 1];
               if (b <= a) continue;
-              segs.push({ text: v.slice(a, b), sel: hasSel && a >= ss && b <= se });
+              const tok = toks.find((t) => a >= t.start && b <= t.end);
+              segs.push({ text: v.slice(a, b), sel: hasSel && a >= ss && b <= se, token: tok?.kind });
             }
             const cursorInSel = hasSel && p >= ss && p < se;
             return (
@@ -268,11 +285,13 @@ export function LoomBar(props: { splash?: boolean }) {
                   <span style={{ fg: ui.primary }}>{"> "}</span>
                   {segs.map((g) => g.sel ? (
                     <span style={{ fg: ui.bgPanel, bg: ui.primary }}>{g.text}</span>
+                  ) : g.token ? (
+                    <span style={{ fg: tokenColor(g.token) }}>{g.text}</span>
                   ) : (
                     <span>{g.text}</span>
                   ))}
                   <span style={{ fg: cursorInSel ? (showCursor() ? ui.bgPanel : ui.primary) : (showCursor() ? ui.primary : ui.bgInput), bg: cursorInSel ? ui.primary : undefined }}>
-                    {"█"}
+                    {"�-^"}
                   </span>
                 </text>
               </box>

@@ -1,7 +1,7 @@
-import { createSignal, For, Show } from "solid-js";
+import { createEffect, createSignal, For, onCleanup, Show } from "solid-js";
 import { useKeyboard } from "@opentui/solid";
 import { spawn } from "node:child_process";
-import { GLYPH, palette, fit } from "../design.ts";
+import { GLYPH, SPIN, TICK_MS, palette, fit } from "../design.ts";
 import { ModalFrame, kbNav } from "./Layer.tsx";
 import { closeModal } from "../store.ts";
 import * as kbs from "../keybinds.ts";
@@ -14,6 +14,8 @@ export type UpdateInfo = {
   latest: string;
   name: string;
   command: string;
+  spec?: string;
+  source?: "npm" | "github";
 };
 
 type Phase = "idle" | "running" | "done" | "error";
@@ -25,6 +27,13 @@ export function UpdateModal(props: { info: UpdateInfo; onRestart?: () => void })
   const [phase, setPhase] = createSignal<Phase>("idle");
   const [detail, setDetail] = createSignal("");
   const [log, setLog] = createSignal<string[]>([]);
+  const [spin, setSpin] = createSignal(0);
+
+  createEffect(() => {
+    if (phase() !== "running") return;
+    const id = setInterval(() => setSpin((n) => n + 1), TICK_MS);
+    onCleanup(() => clearInterval(id));
+  });
 
   const close = () => closeModal();
 
@@ -33,8 +42,9 @@ export function UpdateModal(props: { info: UpdateInfo; onRestart?: () => void })
     setPhase("running");
     setSel(0);
     setLog([]);
-    setDetail("Installing " + props.info.name + "@" + props.info.latest + "...");
-    const args = ["install", "-g", props.info.name + "@latest", "--no-fund", "--no-audit"];
+    setDetail("Installing loomcode " + props.info.latest + "...");
+    const spec = props.info.spec || props.info.name + "@latest";
+    const args = ["install", "-g", spec, "--no-fund", "--no-audit"];
     let child: any;
     try {
       child = spawn("npm", args, {
@@ -68,7 +78,7 @@ export function UpdateModal(props: { info: UpdateInfo; onRestart?: () => void })
       if (code === 0) {
         setPhase("done");
         setSel(0);
-        setDetail("Updated to " + props.info.latest + ". Restart loom to load it.");
+        setDetail("Updated to " + props.info.latest + ". Restart loomcode to load it.");
         return;
       }
       const tail = log().slice(-2).join(" ");
@@ -143,7 +153,9 @@ export function UpdateModal(props: { info: UpdateInfo; onRestart?: () => void })
       footer={footer()}>
       <Show when={phase() === "idle"} fallback={
         <box flexDirection="column">
-          <text fg={phase() === "done" ? ui.success : phase() === "error" ? ui.error : ui.primary}>{fit(detail(), 66)}</text>
+          <text fg={phase() === "done" ? ui.success : phase() === "error" ? ui.error : ui.primary}>
+            {(phase() === "running" ? SPIN[spin() % SPIN.length] + " " : "") + fit(detail(), phase() === "running" ? 64 : 66)}
+          </text>
           <Show when={phase() === "running"}>
             <text fg={ui.fgMuted} marginTop={1}>{"$ " + fit(props.info.command, 62)}</text>
           </Show>
@@ -158,7 +170,7 @@ export function UpdateModal(props: { info: UpdateInfo; onRestart?: () => void })
           </Show>
           <Show when={phase() === "done"}>
             <box flexDirection="column" marginTop={1}>
-              {row(0, "Restart loom now", "loads " + props.info.latest)}
+              {row(0, "Restart loomcode now", "loads " + props.info.latest)}
               {row(1, "Close", "restart later")}
             </box>
           </Show>
@@ -171,11 +183,11 @@ export function UpdateModal(props: { info: UpdateInfo; onRestart?: () => void })
           </Show>
         </box>
       }>
-        <text fg={ui.fg}>A newer loomcode is available on npm.</text>
+        <text fg={ui.fg}>A newer loomcode is available{props.info.source === "github" ? " on GitHub." : " on npm."}</text>
         <text fg={ui.fgMuted} marginTop={1}>{"current: " + props.info.current}</text>
         <text fg={ui.fgMuted}>{"latest:  " + props.info.latest}</text>
         <box flexDirection="column" marginTop={1}>
-          {row(0, "Upgrade now", "npm install -g " + props.info.name + "@latest")}
+          {row(0, "Upgrade now", props.info.source === "github" ? "install GitHub tag" : "install from npm")}
           {row(1, "Continue with current version", "keep " + props.info.current)}
         </box>
       </Show>

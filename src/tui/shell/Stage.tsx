@@ -10,18 +10,42 @@ import {
 } from "../store.ts";
 import { toolDisplay } from "../toolkit.ts";
 import { stripAnsi } from "../toolname.ts";
+import { attachmentLabel } from "../../core/attachments.js";
+import { attachmentTokens } from "../tokens.ts";
 import { formatDiffCount, toSideBySide } from "../../core/file-diffs.js";
 
 const ui = palette();
+const tokenColor = (kind: string) => (kind === "image" ? ui.primary : ui.secondary);
+
+function tokenSegments(line: string): Array<{ text: string; token?: string }> {
+  const toks = attachmentTokens(line);
+  if (!toks.length) return [{ text: line }];
+  const out: Array<{ text: string; token?: string }> = [];
+  let pos = 0;
+  for (const t of toks) {
+    if (t.start > pos) out.push({ text: line.slice(pos, t.start) });
+    out.push({ text: t.text, token: t.kind });
+    pos = t.end;
+  }
+  if (pos < line.length) out.push({ text: line.slice(pos) });
+  return out;
+}
 
 export const PER_LINE = 96;
 export const USER_PREVIEW_LINES = 12;
 const USER_PREVIEW_CHARS = 2400;
 
+const VISUAL_LINES_CACHE = new Map<string, number>();
+const VISUAL_LINES_CACHE_MAX = 200;
 export function estVisualLines(text: any) {
   if (!text) return 1;
+  const raw = String(text);
+  const cached = VISUAL_LINES_CACHE.get(raw);
+  if (cached !== undefined) return cached;
   let n = 0;
-  for (const ln of String(text).split("\n")) n += Math.max(1, Math.ceil((ln.length + 1) / PER_LINE));
+  for (const ln of raw.split("\n")) n += Math.max(1, Math.ceil((ln.length + 1) / PER_LINE));
+  if (VISUAL_LINES_CACHE.size >= VISUAL_LINES_CACHE_MAX) VISUAL_LINES_CACHE.delete(VISUAL_LINES_CACHE.keys().next().value as string);
+  VISUAL_LINES_CACHE.set(raw, n);
   return n;
 }
 
@@ -31,11 +55,19 @@ function termCols(): number {
 function blockW(): number {
   return Math.max(28, termCols() - 6);
 }
+const CLEAN_CACHE = new Map<string, string>();
+const CLEAN_CACHE_MAX = 200;
 function clean(s: any): string {
-  return stripAnsi(String(s == null ? "" : s))
+  const raw = String(s == null ? "" : s);
+  const cached = CLEAN_CACHE.get(raw);
+  if (cached !== undefined) return cached;
+  const out = stripAnsi(raw)
     .replace(/\r\n?/g, "\n")
     .replace(/\t/g, "  ")
     .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, "");
+  if (CLEAN_CACHE.size >= CLEAN_CACHE_MAX) CLEAN_CACHE.delete(CLEAN_CACHE.keys().next().value as string);
+  CLEAN_CACHE.set(raw, out);
+  return out;
 }
 function tail(text: string, n: number): string[] {
   const lines = text.split("\n");
@@ -52,6 +84,8 @@ function Spin(props: { text?: string; fg?: string }) {
 
 function UserTurn(props: { m: any; idx: number }) {
   const content = () => clean(props.m.content);
+  const attached = () => (Array.isArray(props.m.attachments) ? props.m.attachments : []);
+  const attachLine = () => attached().filter((a: any) => a && a.kind !== "image" && !a.placeholder).map((a: any) => attachmentLabel(a)).join("  ");
   const lines = () => estVisualLines(content());
   const big = () => lines() > USER_PREVIEW_LINES;
   const expanded = () => userExpandedIdx() === props.idx;
@@ -63,10 +97,18 @@ function UserTurn(props: { m: any; idx: number }) {
   return (
     <box flexDirection="column" marginTop={1} flexShrink={0}>
       <box flexDirection="column" backgroundColor={ui.bgMsg} paddingX={1} onMouseUp={big() ? toggle : undefined}>
+        <Show when={!!attachLine()}>
+          <text fg={ui.secondary}>{"+ " + attachLine()}</text>
+        </Show>
         <For each={shown().split("\n")}>{(ln: string, i: any) => (
           <text fg={ui.fg}>
             <span style={{ fg: ui.primary }}>{i() === 0 ? "> " : "  "}</span>
-            {ln || " "}
+            {tokenSegments(ln).map((g) => g.token ? (
+              <span style={{ fg: tokenColor(g.token) }}>{g.text}</span>
+            ) : (
+              <span>{g.text}</span>
+            ))}
+            {ln ? "" : " "}
           </text>
         )}</For>
         <Show when={big()}>

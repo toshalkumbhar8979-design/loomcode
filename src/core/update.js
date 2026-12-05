@@ -72,15 +72,83 @@ function markChecked() {
 }
 
 /**
- * @typedef {{ current: string, latest: string, name: string, command: string }} UpdateInfo
+ * @typedef {{ current: string, latest: string, name: string, command: string, spec?: string, source?: 'npm'|'github' }} UpdateInfo
  */
 
+function compareVersions(a, b) {
+  const x = parseVersion(a);
+  const y = parseVersion(b);
+  if (!x || !y) return 0;
+  for (let i = 0; i < 3; i++) {
+    if (x[i] !== y[i]) return x[i] - y[i];
+  }
+  return 0;
+}
+
+function githubRepo() {
+  const raw = typeof PKG.repository === 'string' ? PKG.repository : PKG.repository?.url;
+  const m = String(raw || '').match(/github\.com[/:]([^/]+)\/([^/#]+?)(?:\.git)?(?:[#?].*)?$/i);
+  return m ? { owner: m[1], repo: m[2] } : null;
+}
+
 /**
- * Probe npm for the latest `loom-agent` version. Throttled to one probe per
- * 24h unless `force` is set (the TUI checks on every launch). Never throws,
- * never blocks, and returns null when the installed version is current.
+ * Fallback for GitHub-only releases: find the newest `vX.Y.Z` tag and install
+ * that tag's tarball when npm has not caught up yet.
  *
- * @param {{ force?: boolean, ignoreDisabled?: boolean, fetchImpl?: (input: any, init?: any) => Promise<any> }} [options]
+ * @param {(input: any, init?: any) => Promise<any>} fetchImpl
+ * @returns {Promise<UpdateInfo|null>}
+ */
+async function checkGithubUpdate(fetchImpl) {
+  const repo = githubRepo();
+  if (!repo) return null;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
+  try {
+    const res = await fetchImpl(
+      `https://api.github.com/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.repo)}/tags?per_page=20`,
+      {
+        signal: ctrl.signal,
+        headers: {
+          accept: 'application/vnd.github+json',
+          'user-agent': 'loom-agent-update-check',
+          'cache-control': 'no-cache',
+          pragma: 'no-cache',
+        },
+      },
+    );
+    if (!res || !res.ok) return null;
+    const tags = await res.json();
+    let best = null;
+    for (const item of Array.isArray(tags) ? tags : []) {
+      const tag = String(item?.name || '').trim();
+      const latest = tag.replace(/^v/i, '');
+      if (!parseVersion(latest)) continue;
+      if (!best || compareVersions(latest, best.latest) > 0) best = { tag, latest };
+    }
+    if (!best || !isNewer(best.latest, PKG.version)) return null;
+    const spec = `https://github.com/${repo.owner}/${repo.repo}/archive/refs/tags/${encodeURIComponent(best.tag)}.tar.gz`;
+    return {
+      current: PKG.version,
+      latest: best.latest,
+      name: PKG.name,
+      command: `npm install -g ${spec}`,
+      spec,
+      source: 'github',
+    };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Probe npm for the latest `loom-agent` version, then optionally fall back to
+ * GitHub tags when npm has not caught up. Throttled to one probe per 24h unless
+ * `force` is set (the TUI checks on every launch). Never throws, never blocks,
+ * and returns null when the installed version is current.
+ *
+ * @param {{ force?: boolean, ignoreDisabled?: boolean, github?: boolean, fetchImpl?: (input: any, init?: any) => Promise<any> }} [options]
  * @returns {Promise<UpdateInfo|null>} update details when an upgrade exists
  */
 async function checkForUpdate(options = {}) {
@@ -93,30 +161,48 @@ async function checkForUpdate(options = {}) {
   // want to retry on every startup when offline.
   markChecked();
 
-  try {
+  const fetchImpl = options.fetchImpl || fetch;
+  const attempts = options.force ? 2 : 1;
+  const url = `https://registry.npmjs.org/loom-agent/latest?t=${now}`;
+  for (let attempt = 0; attempt < attempts; attempt++) {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
-    const fetchImpl = options.fetchImpl || fetch;
-    let res;
     try {
-      res = await fetchImpl('https://registry.npmjs.org/loom-agent/latest', { signal: ctrl.signal });
+      const res = await fetchImpl(url, {
+        signal: ctrl.signal,
+        headers: { 'cache-control': 'no-cache', pragma: 'no-cache' },
+      });
+      if (!res || !res.ok) {
+        if (attempt + 1 < attempts) {
+          await new Promise((resolve) => setTimeout(resolve, 300));
+          continue;
+        }
+        break;
+      }
+      const body = /** @type {{version?: unknown}} */ (await res.json());
+      const latest = typeof body?.version === 'string' ? body.version : null;
+      if (latest && isNewer(latest, PKG.version)) {
+        return {
+          current: PKG.version,
+          latest,
+          name: PKG.name,
+          command: `npm install -g ${PKG.name}@latest`,
+          spec: `${PKG.name}@latest`,
+          source: 'npm',
+        };
+      }
+      break;
+    } catch {
+      if (attempt + 1 < attempts) {
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        continue;
+      }
+      break;
     } finally {
       clearTimeout(timer);
     }
-    if (!res || !res.ok) return null;
-    const body = /** @type {{version?: unknown}} */ (await res.json());
-    const latest = typeof body?.version === 'string' ? body.version : null;
-    if (!latest || !isNewer(latest, PKG.version)) return null;
-
-    return {
-      current: PKG.version,
-      latest,
-      name: PKG.name,
-      command: `npm install -g ${PKG.name}@latest`,
-    };
-  } catch {
-    return null;
   }
+  return options.github ? checkGithubUpdate(fetchImpl) : null;
 }
 
 /**

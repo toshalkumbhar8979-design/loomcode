@@ -16,15 +16,47 @@ function dayKey(d) {
   return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
 }
 
+// The ledger is read several times per model step (budget gate, footer
+// refresh) and written once per step. Cache the parsed object keyed by file
+// identity + mtime + size; external edits (tests, another loom process) still
+// invalidate because the stat tuple changes.
+/** @type {{file: string, statKey: string, data: any, valid: boolean}} */
+let loadCache = { file: '', statKey: '', data: null, valid: false };
+
+function invalidate() { loadCache.valid = false; }
+
 function load() {
-  try { return JSON.parse(fs.readFileSync(usageFile(), 'utf8')); } catch { return {}; }
+  const file = usageFile();
+  let stat;
+  try { stat = fs.statSync(file); } catch { loadCache = { file, statKey: '', data: null, valid: false }; return {}; }
+  const statKey = stat.mtimeMs + ':' + stat.ctimeMs + ':' + stat.size;
+  if (loadCache.valid && loadCache.file === file && loadCache.statKey === statKey) return loadCache.data;
+  try {
+    const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+    loadCache = { file, statKey, data, valid: true };
+    return data;
+  } catch {
+    // Keep the fallback cached too: a corrupt ledger should not be re-read on
+    // every budget check. save() replaces the file and refreshes the cache.
+    loadCache = { file, statKey, data: {}, valid: true };
+    return {};
+  }
 }
 
 function save(data) {
   try {
     fs.mkdirSync(path.dirname(usageFile()), { recursive: true });
     fs.writeFileSync(usageFile(), JSON.stringify(data, null, 2));
-  } catch {}
+    const stat = fs.statSync(usageFile());
+    loadCache = {
+      file: usageFile(),
+      statKey: stat.mtimeMs + ':' + stat.ctimeMs + ':' + stat.size,
+      data,
+      valid: true,
+    };
+  } catch {
+    invalidate();
+  }
 }
 
 function normalize(data) {

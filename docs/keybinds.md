@@ -85,7 +85,7 @@ Order of modifiers doesn't matter; the canonical display form is
 | --- | --- | --- |
 | `input_submit` | `return` | `input_submit`, `prompt_submit` |
 | `input_newline` | `shift+return` | `input_newline` |
-| `input_paste` | `ctrl+v` | `input_paste` |
+| `input_paste` | `ctrl+v`, `alt+v` | `input_paste` |
 | `input_select_all` | `ctrl+a` | `input_select_all` |
 | `input_move_left` | `left` | `input_move_left` |
 | `input_move_right` | `right` | `input_move_right` |

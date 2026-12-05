@@ -7,7 +7,14 @@ const ui = palette();
 
 type Inline = { text: string; bold?: boolean; italic?: boolean; code?: boolean; link?: string };
 
+// Streaming re-renders the same paragraph lines many times. Inline parsing is
+// pure, so memoize whole lines; this also covers table cells and list items.
+const INLINE_CACHE = new Map<string, Inline[]>();
+const INLINE_CACHE_MAX = 600;
+
 function parseInline(line: string): Inline[] {
+  const cached = INLINE_CACHE.get(line);
+  if (cached) return cached;
   const tokens: Inline[] = [];
   let i = 0;
   let buf = "";
@@ -76,6 +83,8 @@ function parseInline(line: string): Inline[] {
     i++;
   }
   flush();
+  if (INLINE_CACHE.size >= INLINE_CACHE_MAX) INLINE_CACHE.delete(INLINE_CACHE.keys().next().value as string);
+  INLINE_CACHE.set(line, tokens);
   return tokens;
 }
 
@@ -212,13 +221,16 @@ function langFamily(lang: string): string {
   return "";
 }
 
-function kwSetFor(lang: string): string[] {
-  const fam = langFamily(lang);
-  return fam && KW[fam] ? KW[fam] : KW_ALL;
-}
+// Regex compilation is per language family, not per line. Streaming used to
+// build a new RegExp for every line of every code block on every update.
+type HighlightConfig = { re: RegExp };
+const HIGHLIGHT_CONFIG: Record<string, HighlightConfig> = {};
 
-function highlightLine(line: string, kws: string[]): CodeTok[] {
-  const out: CodeTok[] = [];
+function highlightConfig(fam: string): HighlightConfig {
+  const key = fam || "all";
+  const cached = HIGHLIGHT_CONFIG[key];
+  if (cached) return cached;
+  const kws = fam && KW[fam] ? KW[fam] : KW_ALL;
   const isPyBash = kws.includes("lambda") || kws.includes("elif");
   const kwAlt = "\\b(?:" + kws.join("|") + ")\\b";
   const re = new RegExp(
@@ -229,6 +241,14 @@ function highlightLine(line: string, kws: string[]): CodeTok[] {
       "|([A-Za-z_$][\\w$]*(?=\\())",
     "g"
   );
+  const cfg = { re };
+  HIGHLIGHT_CONFIG[key] = cfg;
+  return cfg;
+}
+
+function highlightLine(line: string, re: RegExp): CodeTok[] {
+  const out: CodeTok[] = [];
+  re.lastIndex = 0;
   let last = 0;
   let m: RegExpExecArray | null;
   const pushPlain = (t: string) => { if (t) out.push({ text: t, style: "plain" }); };
@@ -246,6 +266,22 @@ function highlightLine(line: string, kws: string[]): CodeTok[] {
   return out;
 }
 
+// Per-line token cache: when one line is appended while streaming, the other
+// lines of the block are pure cache hits instead of full regex scans.
+const LINE_CODE_CACHE = new Map<string, CodeTok[]>();
+const LINE_CODE_CACHE_MAX = 1200;
+
+function highlightLineCached(line: string, lang: string): CodeTok[] {
+  const fam = langFamily(lang);
+  const key = (fam || "all") + "\u0000" + line;
+  const cached = LINE_CODE_CACHE.get(key);
+  if (cached) return cached;
+  const tokens = highlightLine(line, highlightConfig(fam).re);
+  if (LINE_CODE_CACHE.size >= LINE_CODE_CACHE_MAX) LINE_CODE_CACHE.delete(LINE_CODE_CACHE.keys().next().value as string);
+  LINE_CODE_CACHE.set(key, tokens);
+  return tokens;
+}
+
 const CODE_CACHE = new Map<string, CodeTok[][]>();
 const CODE_CACHE_MAX = 40;
 
@@ -254,8 +290,7 @@ export function highlightCode(code: string, lang: string): CodeTok[][] {
   const key = (lang || "") + "\u0000" + source;
   const cached = CODE_CACHE.get(key);
   if (cached) return cached;
-  const kws = kwSetFor(lang);
-  const lines = source.split("\n").map(l => highlightLine(l, kws));
+  const lines = source.split("\n").map(l => highlightLineCached(l, lang));
   if (CODE_CACHE.size >= CODE_CACHE_MAX) CODE_CACHE.delete(CODE_CACHE.keys().next().value as string);
   CODE_CACHE.set(key, lines);
   return lines;

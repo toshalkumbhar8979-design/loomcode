@@ -47,7 +47,10 @@ function record(kind, err) {
     );
   } catch {}
 }
-globalThis.__loomTrace = record;
+// Verbose lifecycle tracing is opt-in (LOOM_TRACE=1). Crash logging below
+// stays always-on so a silent TUI import failure is still recorded.
+const TRACE = process.env.LOOM_TRACE === "1" || process.env.LOOM_TRACE === "true";
+globalThis.__loomTrace = TRACE ? record : () => {};
 process.on("uncaughtException", (e) => record("uncaughtException", e));
 process.on("unhandledRejection", (r) => record("unhandledRejection", r));
 
@@ -106,27 +109,29 @@ if (typeof Bun !== "undefined" && Bun.plugin) {
   }
 }
 
-// stdout byte-counter: frames flowing = counter climbs. This splits the two
-// remaining frozen-splash suspects with certainty — if the counter climbs but
-// the screen is frozen, the console is dropping VT repaints (mode flags); if
-// the counter is flat, the renderer flush-loop itself is stalled.
-let __stdoutBytes = 0;
-const __origWrite = process.stdout.write.bind(process.stdout);
-process.stdout.write = function (chunk, ...rest) {
-  try {
-    if (typeof chunk === "string") __stdoutBytes += Buffer.byteLength(chunk, "utf8");
-    else if (chunk && chunk.length) __stdoutBytes += chunk.length;
-  } catch {}
-  return __origWrite(chunk, ...rest);
-};
+// Optional diagnostics: wrap stdout and emit a heartbeat every 3s so a frozen
+// renderer can be distinguished from a stalled flush loop. Off by default:
+// the wrapper ran on every frame and the heartbeat appended to
+// ~/.loom/tui-crash.log every 3s in normal use.
+if (TRACE) {
+  let __stdoutBytes = 0;
+  const __origWrite = process.stdout.write.bind(process.stdout);
+  process.stdout.write = function (chunk, ...rest) {
+    try {
+      if (typeof chunk === "string") __stdoutBytes += Buffer.byteLength(chunk, "utf8");
+      else if (chunk && chunk.length) __stdoutBytes += chunk.length;
+    } catch {}
+    return __origWrite(chunk, ...rest);
+  };
 
-const __hbStart = Date.now();
-let __hbTick = 0;
-let __hbScheduled = __hbStart;
-const __hbTimer = setInterval(() => {
-  const now = Date.now();
-  record("heartbeat", new Error(`tick=${++__hbTick} lag=${now - __hbScheduled}ms uptime=${now - __hbStart}ms stdoutBytes=${__stdoutBytes}`));
-  __hbScheduled = now + 3000;
-}, 3000);
-try { __hbTimer.unref?.(); } catch {}
-process.on("exit", () => { try { record("exit", new Error(`uptime=${Date.now() - __hbStart}ms ticks=${__hbTick} stdoutBytes=${__stdoutBytes}`)); } catch {} });
+  const __hbStart = Date.now();
+  let __hbTick = 0;
+  let __hbScheduled = __hbStart;
+  const __hbTimer = setInterval(() => {
+    const now = Date.now();
+    record("heartbeat", new Error(`tick=${++__hbTick} lag=${now - __hbScheduled}ms uptime=${now - __hbStart}ms stdoutBytes=${__stdoutBytes}`));
+    __hbScheduled = now + 3000;
+  }, 3000);
+  try { __hbTimer.unref?.(); } catch {}
+  process.on("exit", () => { try { record("exit", new Error(`uptime=${Date.now() - __hbStart}ms ticks=${__hbTick} stdoutBytes=${__stdoutBytes}`)); } catch {} });
+}

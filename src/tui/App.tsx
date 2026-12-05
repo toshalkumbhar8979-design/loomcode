@@ -12,7 +12,7 @@ import { palette, setTheme, themeOptions, themeName, WORDMARK_CODE_PLAIN, VERSIO
 import {
   messages, setMessages, input, setInput, cursor, setCursor, setDraft,
   selStart, selEnd, setSelStart, setSelEnd, clearSelection,
-  pastedAt, setPastedAt,
+  pastedAt, setPastedAt, attachments, setAttachments, addAttachments, clearAttachments,
   thinking, setThinking,
   thinkStart, setThinkStart,
   modal, openModal, closeModal,
@@ -44,6 +44,8 @@ import { prettyToolName, stripAnsi } from "./toolname.ts";
 import { toolDisplay } from "./toolkit.ts";
 import { Stage, estVisualLines, USER_PREVIEW_LINES } from "./shell/Stage.tsx";
 import { LoomBar } from "./shell/LoomBar.tsx";
+import { attachmentsFromText, readClipboardFiles, readClipboardImageAttachment } from "./clipboard.ts";
+import { tokenAfter, tokenBefore, tokenEndAt, tokenStartAt } from "./tokens.ts";
 import { Boot } from "./shell/Boot.tsx";
 import { Gate } from "./overlays/Gate.tsx";
 import { Toasts } from "./overlays/Toasts.tsx";
@@ -82,6 +84,9 @@ export function App(props: { initialPrompt?: string; resumeSession?: string; aut
   if (props.autoMode) setSessionAuto(true);
 
   let escArmAt: number | null = null;
+  let lastTextPasteAt = 0;
+  let clipboardPasteBusy = false;
+  let imagePasteSeq = 0;
   let pointerTimer: any = null;
   let pendingPointer = { x: 0, y: 0 };
 
@@ -100,7 +105,7 @@ export function App(props: { initialPrompt?: string; resumeSession?: string; aut
     const info = pendingUpdate();
     if (!info) return;
     if (permission() || modal() || thinking()) return;
-    if (messages().length > 0 || input().trim()) {
+    if (input().trim()) {
       setPendingUpdate(null);
       showToast("Update " + info.latest + " available - run " + info.command, "info", 6000);
       return;
@@ -213,13 +218,19 @@ export function App(props: { initialPrompt?: string; resumeSession?: string; aut
     if (!text) { setSuggestions([]); setAutoKind("none"); setAutoIndex(0); return; }
     if (text.startsWith("/")) {
       const q = text.slice(1).toLowerCase();
-      const hits = SLASH_LIST.filter(c => c.cmd.startsWith(q)).map(c => ({ label: "/" + c.cmd, desc: c.desc } as Suggestion));
-      try {
-        const { listCustomCommands } = require("../core/custom-commands.js");
-        for (const cc of listCustomCommands()) {
-          if (cc.name.toLowerCase().startsWith(q)) hits.push({ label: "/" + cc.name, desc: "custom command" });
-        }
-      } catch {}
+      // Empty "/" shows a curated shortlist; typing searches every command
+      // (and custom commands). Keeps the popup scannable without hiding power
+      // commands: /san still finds /sandbox on the first keystrokes.
+      const pool = q ? SLASH_LIST : SLASH_LIST.filter(c => c.featured);
+      const hits = pool.filter(c => c.cmd.startsWith(q)).map(c => ({ label: "/" + c.cmd, desc: c.desc } as Suggestion));
+      if (q) {
+        try {
+          const { listCustomCommands } = require("../core/custom-commands.js");
+          for (const cc of listCustomCommands()) {
+            if (cc.name.toLowerCase().startsWith(q)) hits.push({ label: "/" + cc.name, desc: "custom command" });
+          }
+        } catch {}
+      }
       setSuggestions(hits); setAutoKind("slash"); setAutoIndex(0);
     } else if (text.startsWith("@") && !/\s/.test(text.slice(text.lastIndexOf("@") + 1))) {
       const m = text.match(/@([\w\.\-\/\\]*)$/);
@@ -239,8 +250,9 @@ export function App(props: { initialPrompt?: string; resumeSession?: string; aut
     }
   }
 
-  function submit(text: string) {
-    const raw = text.trim();
+  function submit(text: string, atts: any[] = []) {
+    const haveAtts = Array.isArray(atts) && atts.length > 0;
+    const raw = text.trim() || (haveAtts ? "Please review the attached file(s)." : "");
     if (!raw) return;
     setSuggestions([]); setAutoKind("none"); setAutoIndex(0);
 
@@ -301,16 +313,16 @@ export function App(props: { initialPrompt?: string; resumeSession?: string; aut
     if (thinking()) return;
     recordPrompt(expanded);
     setDraft("");
-    runPrompt(userText != null ? userText : expanded, false, agentId, userText);
+    runPrompt(userText != null ? userText : expanded, false, agentId, userText, atts);
   }
 
-  function runPrompt(raw: string, shown: boolean, agentId?: string | null, userText?: string) {
+  function runPrompt(raw: string, shown: boolean, agentId?: string | null, userText?: string, atts: any[] = []) {
     const preUi = messages().slice();
     const preSess = getSession().messages.slice();
     const preTodos = (getSession().todos || []).slice();
     const preStep = _undo.push({ ui: preUi, session: preSess, todos: preTodos }, raw);
 
-    if (!shown) appendMessage({ role: "user", content: raw });
+    if (!shown) appendMessage({ role: "user", content: raw, attachments: atts });
     setTimeout(async () => {
       try {
         const rp = await createRestorePointAsync(raw);
@@ -367,7 +379,10 @@ export function App(props: { initialPrompt?: string; resumeSession?: string; aut
         })),
       });
     });
-    const sendOpts: any = agentId ? { agentId } : undefined;
+    const sendOpts: any = {};
+    if (agentId) sendOpts.agentId = agentId;
+    if (atts.length) sendOpts.attachments = atts;
+    const turnOpts = Object.keys(sendOpts).length ? sendOpts : undefined;
 
     try {
       sess.sendUserMessage(raw, {
@@ -519,7 +534,7 @@ export function App(props: { initialPrompt?: string; resumeSession?: string; aut
           appendMessage({ role: "system", content: "Model — tokens finished on " + info.from + ", auto-switched to " + info.to + " and retrying." });
           refreshProviderState();
         },
-      }, sendOpts).then((resp: any) => {
+      }, turnOpts).then((resp: any) => {
         ensureTextPart(resp.content);
         flushStream();
         const isErr = resp.type === "error";
@@ -579,8 +594,88 @@ export function App(props: { initialPrompt?: string; resumeSession?: string; aut
     setTimeout(() => {
       if (thinking() || permission() || modal()) return;
       const next = dequeueDraft();
-      if (next) submit(next);
+      if (next) submit(next.text, next.attachments);
     }, 60);
+  }
+
+  createEffect(() => {
+    const v = input();
+    const atts = attachments();
+    if (!atts.some((a: any) => a && a.placeholder && !v.includes(a.placeholder))) return;
+    setAttachments(atts.filter((a: any) => !a || !a.placeholder || v.includes(a.placeholder)));
+  });
+
+  function insertAttachmentToken(attachment: any) {
+    const kind = attachment && attachment.kind === "image" ? "image" : "file";
+    let placeholder = "";
+    if (kind === "image") {
+      const existing = attachments().filter((a: any) => a && a.kind === "image");
+      let max = 0;
+      for (const a of existing) {
+        const m = String(a.placeholder || "").match(/\[ image (\d+) \]/);
+        if (m) max = Math.max(max, Number(m[1]));
+      }
+      placeholder = "[ image " + (max + 1) + " ]";
+    } else {
+      const raw = String(attachment?.name || attachment?.path || "file").split(/[\\/]/).pop() || "file";
+      const name = raw.replace(/[\[\]\r\n]/g, "").trim().slice(0, 64) || "file";
+      const existing = attachments().filter((a: any) => a && a.kind !== "image");
+      let max = 0;
+      for (const a of existing) {
+        const m = String(a.placeholder || "").match(/\[ file (\d+):/);
+        if (m) max = Math.max(max, Number(m[1]));
+      }
+      placeholder = "[ file " + (max + 1) + ": " + name + " ]";
+    }
+    const att = {
+      ...attachment,
+      kind,
+      id: String(attachment.id || attachment.path || kind) + "-" + (++imagePasteSeq),
+      sourceId: attachment.id,
+      placeholder,
+    };
+    const token = placeholder + " ";
+    const v = input();
+    const ss = selStart(), se = selEnd();
+    const hasSel = ss >= 0 && se > ss;
+    const p = Math.min(cursor(), v.length);
+    const at = hasSel ? ss : p;
+    const lead = at > 0 && !/\s/.test(v[at - 1]) ? " " : "";
+    const insert = lead + token;
+    const n = hasSel ? v.slice(0, ss) + insert + v.slice(se) : v.slice(0, p) + insert + v.slice(p);
+    clearSelection();
+    setDraft(n, at + insert.length);
+    setPastedAt(0);
+    updateAutocomplete(n);
+    historyReset();
+    addAttachments([att]);
+    showToast("Attached " + placeholder, "ok");
+  }
+
+  async function pasteClipboardAttachment(opts: { quiet?: boolean } = {}) {
+    if (clipboardPasteBusy || modal()) return;
+    clipboardPasteBusy = true;
+    const started = Date.now();
+    try {
+      const image = await readClipboardImageAttachment();
+      if (image) {
+        insertAttachmentToken(image);
+        return;
+      }
+      if (process.platform !== "win32") return;
+      // A normal text paste arrives as a bracketed paste event in the same
+      // keystroke; only fall back to Explorer's FileDropList when it did not.
+      await new Promise((r) => setTimeout(r, 120));
+      if (lastTextPasteAt >= started) return;
+      const files = await readClipboardFiles();
+      if (files.length) {
+        for (const file of files) insertAttachmentToken(file);
+      } else if (lastTextPasteAt < started && !opts.quiet) {
+        showToast("Could not read an image or file from the clipboard.", "info");
+      }
+    } finally {
+      clipboardPasteBusy = false;
+    }
   }
 
   function syncSessionForSave() {
@@ -680,6 +775,7 @@ export function App(props: { initialPrompt?: string; resumeSession?: string; aut
         turnId: m.turnId,
       };
       if (m.reasoning) clean.reasoning = m.reasoning;
+      if (Array.isArray(m.attachments) && m.attachments.length) clean.attachments = m.attachments;
       return clean;
     });
     setMessages(data.messages.map((m: any) => {
@@ -688,6 +784,7 @@ export function App(props: { initialPrompt?: string; resumeSession?: string; aut
         return null;
       }
       const out: any = { role: m.role, content: m.content, toolCalls: m.toolCalls, thinkTime: m.thinkTime, turnId: m.turnId };
+      if (Array.isArray(m.attachments) && m.attachments.length) out.attachments = m.attachments;
       if (m.role === "assistant") {
         if (m.reasoning && !m.thinkingContent) out.thinkingContent = m.reasoning;
         if (Array.isArray(m.parts) && m.parts.length) {
@@ -736,8 +833,8 @@ export function App(props: { initialPrompt?: string; resumeSession?: string; aut
       case "agents": showAgentsText(); return;
       case "update": {
         if (thinking()) { showToast("Wait for the current turn to finish before checking for updates", "error"); return; }
-        showToast("Checking npm for updates...", "info", 2000);
-        void checkForUpdate({ force: true, ignoreDisabled: true }).then((info: UpdateInfo | null) => {
+        showToast("Checking npm and GitHub for updates...", "info", 2000);
+        void checkForUpdate({ force: true, ignoreDisabled: true, github: true }).then((info: UpdateInfo | null) => {
           if (!info) { showToast("loomcode " + VERSION + " is up to date", "ok", 4000); return; }
           openModal({ type: "update", ...info });
         }).catch(() => showToast("Update check failed", "error", 4000));
@@ -1096,7 +1193,7 @@ export function App(props: { initialPrompt?: string; resumeSession?: string; aut
           onPick(val: any) {
             closeModal();
             if (val !== "clear") { showToast("Session kept.", "info"); return; }
-            sess.reset(); setMessages([]); showToast("Session cleared.", "ok"); refreshUsage();
+            sess.reset(); setMessages([]); clearAttachments(); showToast("Session cleared.", "ok"); refreshUsage();
           },
         });
         return;
@@ -1405,6 +1502,14 @@ export function App(props: { initialPrompt?: string; resumeSession?: string; aut
     }
     const p = Math.min(cursor(), input().length);
     const v = input();
+    const tok = kind === "backspace" ? tokenBefore(v, p) : tokenAfter(v, p);
+    if (tok) {
+      const n = v.slice(0, tok.start) + v.slice(tok.end);
+      setDraft(n, tok.start);
+      updateAutocomplete(n);
+      historyReset();
+      return;
+    }
     let n: string, np: number;
     if (kind === "backspace") { if (p === 0) return; n = v.slice(0, p - 1) + v.slice(p); np = p - 1; }
     else { if (p >= v.length) return; n = v.slice(0, p) + v.slice(p + 1); np = p; }
@@ -1485,7 +1590,7 @@ export function App(props: { initialPrompt?: string; resumeSession?: string; aut
           if (m && m.onCancel) m.onCancel();
           return;
         }
-        setDraft(""); setSuggestions([]); setAutoKind("none"); setAutoIndex(0); historyReset(); clearSelection(); setPastedAt(0);
+        setDraft(""); setSuggestions([]); setAutoKind("none"); setAutoIndex(0); historyReset(); clearSelection(); setPastedAt(0); clearAttachments();
         return;
       }
       case "modal_cancel": {
@@ -1497,7 +1602,8 @@ export function App(props: { initialPrompt?: string; resumeSession?: string; aut
       case "input_submit": {
         if (pickSuggestion()) return;
         const text = input().trim();
-        if (!text) return;
+        const atts = attachments();
+        if (!text && !atts.length) return;
         const wantsCmd = text.startsWith("/") || text.startsWith("!");
         if (text.startsWith("# ") && text.slice(2).trim()) {
           try {
@@ -1505,17 +1611,17 @@ export function App(props: { initialPrompt?: string; resumeSession?: string; aut
             const okR = memR.appendMemory(text.slice(2).trim(), "project");
             showToast(okR ? "Remembered → LOOM.md" : "Could not write LOOM.md", okR ? "ok" : "error");
           } catch { showToast("Could not write LOOM.md", "error"); }
-          clearSelection(); setDraft(""); setPastedAt(0);
+          clearSelection(); setDraft(""); setPastedAt(0); clearAttachments();
           return;
         }
         if (thinking() && !wantsCmd) {
-          queueDraft(text);
-          clearSelection(); setDraft(""); setPastedAt(0);
+          queueDraft(text, atts);
+          clearSelection(); setDraft(""); setPastedAt(0); clearAttachments();
           showToast("Queued — " + queuedDrafts().length + " waiting", "ok");
           return;
         }
-        clearSelection(); setDraft(""); setPastedAt(0);
-        submit(text);
+        clearSelection(); setDraft(""); setPastedAt(0); clearAttachments();
+        submit(text, atts);
         return;
       }
       case "input_newline": {
@@ -1526,8 +1632,22 @@ export function App(props: { initialPrompt?: string; resumeSession?: string; aut
         historyReset();
         return;
       }
-      case "input_move_left": clearSelection(); setCursor(c => Math.max(0, c - 1)); return;
-      case "input_move_right": clearSelection(); setCursor(c => Math.min(input().length, c + 1)); return;
+      case "input_move_left": {
+        clearSelection();
+        const v = input();
+        const p = Math.min(cursor(), v.length);
+        const start = tokenStartAt(v, p);
+        setCursor(start != null ? start : Math.max(0, p - 1));
+        return;
+      }
+      case "input_move_right": {
+        clearSelection();
+        const v = input();
+        const p = Math.min(cursor(), v.length);
+        const end = tokenEndAt(v, p);
+        setCursor(end != null ? end : Math.min(v.length, p + 1));
+        return;
+      }
       case "line_home": clearSelection(); setCursor(0); return;
       case "line_end": clearSelection(); setCursor(input().length); return;
       case "input_backspace": setPastedAt(0); editDelete("backspace"); return;
@@ -1544,7 +1664,7 @@ export function App(props: { initialPrompt?: string; resumeSession?: string; aut
       }
       case "up_context": caretOrHistory(-1); return;
       case "down_context": caretOrHistory(1); return;
-      case "input_paste": return;
+      case "input_paste": void pasteClipboardAttachment(); return;
       default: {
         const slash = kbs.slashFor(action);
         if (slash) { processSlash(slash); return; }
@@ -1580,6 +1700,8 @@ export function App(props: { initialPrompt?: string; resumeSession?: string; aut
       if (la) { kbs.cancelLeader(); runAction(la, ks); return; }
       kbs.cancelLeader();
     }
+
+    if (kbs.is("input_paste", ks) || (key.ctrl && !key.shift && !key.meta && k === "v")) { runAction("input_paste"); return; }
 
     if (permission()) return;
 
@@ -1679,9 +1801,26 @@ export function App(props: { initialPrompt?: string; resumeSession?: string; aut
   });
 
   usePaste((event: any) => {
-    if (modal() || permission()) return;
+    if (modal()) return;
+    const meta = event?.metadata || {};
+    const mime = String(meta.mimeType || "").toLowerCase();
+    if (meta.kind === "binary" || mime.startsWith("image/")) {
+      void pasteClipboardAttachment();
+      return;
+    }
     const txt = new TextDecoder().decode(event?.bytes || "").replace(/\r\n?/g, "\n");
-    if (!txt) return;
+    if (!txt) {
+      if (process.platform === "win32") void pasteClipboardAttachment({ quiet: true });
+      return;
+    }
+    if (permission()) return;
+    lastTextPasteAt = Date.now();
+    const attached = attachmentsFromText(txt);
+    if (attached.length) {
+      for (const att of attached) insertAttachmentToken(att);
+      historyReset();
+      return;
+    }
     const v = input();
     const ss = selStart(), se = selEnd();
     const hasSel = ss >= 0 && se > ss;
@@ -1714,7 +1853,7 @@ export function App(props: { initialPrompt?: string; resumeSession?: string; aut
       setTimeout(() => { if (!autoPerm() && !permission() && !modal()) askSessionPermissions(); }, 500);
     }
     const updateTimer = setTimeout(() => {
-      void checkForUpdate({ force: true }).then((info: UpdateInfo | null) => {
+      void checkForUpdate({ force: true, github: true }).then((info: UpdateInfo | null) => {
         if (info) setPendingUpdate(info);
       }).catch(() => {});
     }, 900);

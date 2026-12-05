@@ -4,6 +4,25 @@ All notable changes to **Loom Code** are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.5] - 2026-12-06
+
+### Added
+- **Inline clipboard attachments.** Images paste as `[ image N ]` tokens and
+  files as `[ file N: name ]`; both are highlighted, move atomically, and
+  remove their attachment when deleted. `Ctrl+V` also works while the
+  permission prompt is open, with `Alt+V` as a terminal-safe fallback.
+- **Live update installation.** The update panel streams npm output with a
+  spinner, then offers `Restart loomcode now` to load the new version.
+
+### Fixed
+- **Automatic update detection is more reliable.** Registry probes bypass HTTP
+  caches, forced TUI checks retry a transient network failure once, and a
+  GitHub tag fallback catches releases that have not reached npm yet.
+
+### Tests
+- 49 interactive TUI tests, 405 unit tests (2 skipped) across 37 files, and the
+  full 8-scenario offline harness pass.
+
 ## [1.8.4] - 2026-12-02
 
 ### Added

@@ -17,12 +17,13 @@ const CFG_TMP = fs.mkdtempSync(path.join(os.tmpdir(), "loom-prov-cfg-"));
 process.env.LOOM_CONFIG_DIR = CFG_TMP;
 
 let PROVIDERS, PROVIDER_ORDER, getModelMeta, ProviderRouter;
-let anthropic, openaiCompat;
+let anthropic, openaiCompat, codex;
 
 beforeAll(() => {
   ({ PROVIDERS, PROVIDER_ORDER, getModelMeta, ProviderRouter } = require("./index.js"));
   anthropic = require("./anthropic.js");
   openaiCompat = require("./openai-compat.js");
+  codex = require("./codex.js");
 });
 
 afterAll(() => {
@@ -193,6 +194,36 @@ test("formatMessages: system first, tool/assistant calls mapped", () => {
   expect(msgs[2].role).toBe("assistant");
   expect(msgs[2].tool_calls[0].function).toEqual({ name: "read", arguments: JSON.stringify({ filePath: "x.ts" }) });
   expect(msgs[3]).toEqual({ role: "tool", tool_call_id: "t1", content: "result" });
+});
+
+test("attachments: user images + text files serialize for OpenAI/Anthropic/Codex", () => {
+  const imgPath = path.join(CFG_TMP, "tiny.png");
+  const txtPath = path.join(CFG_TMP, "note.txt");
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII=", "base64");
+  fs.writeFileSync(imgPath, png);
+  fs.writeFileSync(txtPath, "attached hello");
+  const atts = [
+    { kind: "image", name: "tiny.png", mimeType: "image/png", size: png.length, path: imgPath },
+    { kind: "file", name: "note.txt", mimeType: "text/plain", size: 14, path: txtPath, text: "attached hello" },
+  ];
+  const msgs = openaiCompat.formatMessages([{ role: "user", content: "look", attachments: atts }], {});
+  expect(Array.isArray(msgs[0].content)).toBe(true);
+  expect(msgs[0].content[0]).toEqual({ type: "text", text: "look" });
+  expect(msgs[0].content[1].type).toBe("image_url");
+  expect(msgs[0].content[1].image_url.url.startsWith("data:image/png;base64,")).toBe(true);
+  expect(msgs[0].content[2].text).toContain("attached hello");
+
+  const an = anthropic.buildBody([{ role: "user", content: "look", attachments: atts }], { model: SONNET });
+  const blocks = an.messages[0].content;
+  expect(blocks[1].type).toBe("image");
+  expect(blocks[1].source.media_type).toBe("image/png");
+  expect(blocks[1].source.data.length).toBeGreaterThan(10);
+  expect(blocks[2].text).toContain("attached hello");
+  expect(blocks.some((b) => b.cache_control)).toBe(true);
+
+  const input = codex.formatInput([{ role: "user", content: "look", attachments: atts }]);
+  expect(input[0].content[1]).toEqual({ type: "input_image", image_url: msgs[0].content[1].image_url.url });
+  expect(input[0].content[2].text).toContain("attached hello");
 });
 
 test("parseToolCalls: valid args parsed, invalid args become {}", () => {

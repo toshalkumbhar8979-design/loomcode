@@ -110,6 +110,10 @@ test("runSubagent: unknown id and primary id produce errors", async () => {
   expect(primary.error).toContain("primary agent");
   const noPrompt = await agents.runSubagent({ agentId: "explore" });
   expect(noPrompt.error).toContain("non-empty prompt");
+  // Security audits are user-initiated only: the main agent cannot auto-delegate.
+  const manual = await agents.runSubagent({ agentId: "security", prompt: "audit the repo" });
+  expect(manual.error).toContain("manual-only");
+  expect(manual.error).toContain("/security");
 });
 
 test("runSubagent: child session runs the delegated prompt with agent gating and streams progress", async () => {

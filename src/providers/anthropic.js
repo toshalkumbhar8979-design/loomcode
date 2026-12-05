@@ -1,5 +1,6 @@
 const { getApiKey, getBaseUrl } = require('../config/settings');
 const { ensureFreshAuth, credentialFor } = require('../auth');
+const { imageBase64, fileTextBlock } = require('../core/attachments');
 
 function getKey() {
   return getApiKey('anthropic') || process.env.ANTHROPIC_API_KEY || process.env.CLAUDE_API_KEY;
@@ -59,6 +60,30 @@ function formatContentText(text) {
     : [{ type: 'text', text: typeof text === 'string' ? text : JSON.stringify(text) }];
 }
 
+function formatUserContent(m) {
+  const atts = Array.isArray(m.attachments) ? m.attachments.filter(Boolean) : [];
+  if (!atts.length) return formatContentText(m.content);
+  const parts = Array.isArray(m.content)
+    ? m.content.slice()
+    : (m.content ? [{ type: 'text', text: String(m.content) }] : []);
+  for (const att of atts) {
+    if (att.kind === 'image') {
+      const data = imageBase64(att);
+      if (data) {
+        parts.push({
+          type: 'image',
+          source: { type: 'base64', media_type: att.mimeType || 'image/png', data },
+        });
+      } else {
+        parts.push({ type: 'text', text: '[Attached image unavailable: ' + (att.name || att.path || 'image') + ']' });
+      }
+      continue;
+    }
+    parts.push({ type: 'text', text: fileTextBlock(att) });
+  }
+  return parts.length ? parts : [{ type: 'text', text: '[Attachment]' }];
+}
+
 /**
  * @typedef {Object} AnthropicBody
  * @property {string} model
@@ -91,7 +116,7 @@ function buildBody(messages, options) {
   for (const m of messages) {
     if (m.role === 'system') { systemMsgs.push(m.content); continue; }
     if (m.role === 'user') {
-      out.push({ role: 'user', content: formatContentText(m.content) });
+      out.push({ role: 'user', content: formatUserContent(m) });
       continue;
     }
     if (m.role === 'tool') {
@@ -158,7 +183,7 @@ function buildBody(messages, options) {
     if (Array.isArray(last.content) && last.content.length) {
       for (let ci = last.content.length - 1; ci >= 0; ci--) {
         const lb = last.content[ci];
-        if (!lb || lb.type === 'thinking') continue;
+        if (!lb || lb.type === 'thinking' || lb.type === 'image') continue;
         if (!lb.cache_control) lb.cache_control = { type: 'ephemeral' };
         break;
       }

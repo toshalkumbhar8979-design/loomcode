@@ -28,13 +28,13 @@ An AI-powered coding agent for the terminal with multi-provider support and a fu
 - Opt-in formatter + LSP verification: `formatter: true` formats writes/edits; `lsp: true` appends fresh diagnostics to the same tool result so the agent fixes type/lint errors in the same turn
 - Agentic tool loop (multiple tool calls per turn)
 - MCP (Model Context Protocol) server integration — MCP tools are permission-gated (`mcp` rule, default ask)
-- Drag-to-copy selections, paste support
+- Drag-to-copy selections; paste text, clipboard images, and file paths (attachments are sent to vision-capable models)
 - Session memory, /undo, /redo, /compact, /reset, /fork
-- Automatic npm update check with a live in-TUI upgrade prompt, npm output, and one-key restart (background, non-blocking)
+- Automatic npm/GitHub update check with a live in-TUI upgrade prompt, install output, and one-key restart (background, non-blocking)
 - Background structured compaction: summaries warm at 60% context and apply at the next safe boundary, preserving goal, state, files, decisions, tests, errors, and next steps
 - One-shot print mode: `loom -p "query"`
 - Editor integration via the Agent Client Protocol (ACP): `loom acp` (JSON-RPC over stdio) so Zed, JetBrains, and Neovim plugins can drive Loom as their coding agent
-- OpenCode-style agent harness: main orchestrator agent delegates to specialist subagents (`research`, `coder`, `reviewer`, `security`, `tester`, `web`, `explore`, `scout`) via the `task` tool, and a drive-to-completion loop keeps working while todos are still open
+- OpenCode-style agent harness: main orchestrator agent delegates to specialist subagents (`research`, `coder`, `reviewer`, `tester`, `web`, `explore`, `scout`) via the `task` tool, while the manual-only `security` subagent runs only from `/security` or `@security` — and a drive-to-completion loop keeps working while todos are still open
 - Headless browser tool (`browser`) — navigate, click, fill, read the DOM, and screenshot real pages from the `web` agent
 - Usage & billing tracking per session + lifetime
 - Hooks: `userPromptSubmit` (block or inject context before a prompt runs) and `subagentStop` in `.loom/hooks.json`
@@ -144,6 +144,13 @@ loom auth logout <provider>       # remove one credential
 loom auth logout --all            # wipe the vault
 ```
 
+Paste clipboard images or copied files with `Ctrl+V` (or `Alt+V` if your
+terminal captures `Ctrl+V`). Pasting works while the permission prompt is open.
+Images appear inline as `[ image 1 ]`, `[ image 2 ]` tokens and files as
+`[ file 1: name ]`; tokens are highlighted, move as one unit, and backspace
+deletes the whole token. Text files up to 256 KB are inlined and larger/binary
+files are attached by path. `Esc` clears pending attachments.
+
 ## Provider accounts (`loom auth`)
 
 `loom auth` stores credentials in an encrypted vault at `~/.loom/auth.json`
@@ -194,6 +201,9 @@ Full transport spec, JetBrains/Neovim configs, the protocol walkthrough, and a
 self-test client (`node scripts/acp-smoke.js`) live in **[docs/acp.md](docs/acp.md)**.
 
 ## Slash Commands (46 total)
+
+Typing `/` shows a curated shortlist of the ten most-used commands; keep typing
+to search the full list (for example `/san` finds `/sandbox`).
 
 | Command | Args | Description |
 |---------|------|-------------|
@@ -292,7 +302,8 @@ tool when a subtask warrants it, or **manually**, when you prefix a message with
 | `scout`   | `read`, `glob`, `grep`, `webfetch` | External research: fetch docs, check APIs and dependencies. Read-only. |
 | `general` | all tools, minus `task` | General-purpose autonomous subagent for self-contained implementation tasks, bug fixes, and multi-step work. |
 | `architect` | read-only, minus `task` | Maps system boundaries, risks, and a minimal implementation plan for broad changes. |
-| `coder` / `tester` / `reviewer` / `security` | scoped tools, minus `task` | Implement, verify, review, and adversarially audit focused work packages. |
+| `coder` / `tester` / `reviewer` | scoped tools, minus `task` | Implement, verify, and review focused work packages. |
+| `security` | scoped tools, minus `task` | Manual-only adversarial audit via `/security` or `@security`; never auto-delegated. |
 
 Every subagent cannot delegate further (subagents never get the `task` tool),
 so delegation always terminates. Tools run on the normal user system by default;
@@ -358,7 +369,9 @@ coder needs them.
 
    The auditor maps trust boundaries, traces untrusted input to dangerous
    sinks, runs dependency/scanner checks, and reports CONFIRMED vs UNCONFIRMED
-   findings with file:line evidence, impact, and a concrete fix.
+   findings with file:line evidence, impact, and a concrete fix. This agent is
+   manual-only: the orchestrator never delegates to it automatically, so audit
+   runs start only from `/security` or an explicit `@security` mention.
 
 ### Listing, configuring, and extending agents
 
@@ -447,7 +460,7 @@ LoomCode/
 │       ├── toolkit.ts        # Tool output formatting helpers
 │       ├── reports.ts        # /help, /status, /keybinds text
 │       ├── suite-home.ts     # Temp HOME for the interactive test suite
-│       ├── test-interactive.tsx  # 46 keyboard-interaction tests
+│       ├── test-interactive.tsx  # 49 keyboard-interaction tests
 │       ├── shell/
 │       │   ├── Boot.tsx      # Splash: anchored robot head, tagline, composer
 │       │   ├── LoomBar.tsx   # Composer + status rows

@@ -108,6 +108,33 @@ test("estimateTokens: chars/4 incl. tool call inputs, system prompt and schema",
   expect(s.estimateTokens()).toBe(expected + 150);
 });
 
+test("estimateTokens: caches per-message chars but sees replaced rows", () => {
+  const s = freshSession();
+  s.systemPrompt = "";
+  s._toolSchemaChars = 0;
+  s.addMessage({ role: "tool", content: "aaaaaaaaaa", toolCalls: [{ input: { x: "y" } }] });
+  const first = s.estimateTokens();
+  s.messages[0] = { ...s.messages[0], content: "a".repeat(200) };
+  expect(s.estimateTokens()).toBeGreaterThan(first);
+});
+
+test("ageHistory: elides old tool rows once and reuses cached aged objects", () => {
+  const s = freshSession();
+  const long = "x".repeat(4000);
+  for (let i = 0; i < 14; i++) s.addMessage({ role: "tool", content: long });
+  const first = s.ageHistory(s.messages);
+  expect(first[0]._aged).toBe(true);
+  expect(first[0].content.length).toBeLessThan(long.length);
+  const second = s.ageHistory(s.messages);
+  expect(second[0]).toBe(first[0]);
+});
+
+test("ageHistory: returns the original array when no row needs aging", () => {
+  const s = freshSession();
+  for (let i = 0; i < 13; i++) s.addMessage({ role: "tool", content: "short" });
+  expect(s.ageHistory(s.messages)).toBe(s.messages);
+});
+
 test("shouldCompact: short conversations never compact", () => {
   const s = freshSession();
   s.addMessage({ role: "user", content: "hi" });
@@ -647,6 +674,15 @@ test("sendUserMessage: appends user message, emits turn events", async () => {
   expect(s.turnCount).toBe(1);
   expect(s.messages.some((m) => m.role === "user" && m.content === "hello")).toBe(true);
   expect(seen).toEqual(["start:hello", "end:text"]);
+});
+
+test("sendUserMessage: attachments stay on the user row", async () => {
+  const s = freshSession();
+  s.runTurn = async () => ({ type: "text", content: "ok" });
+  const attachments = [{ id: "img1", kind: "image", name: "x.png", mimeType: "image/png", path: "/tmp/x.png", size: 12 }];
+  await s.sendUserMessage("look", {}, { attachments });
+  const row = s.messages.find((m) => m.role === "user" && m.content === "look");
+  expect(row.attachments).toEqual(attachments);
 });
 
 test("skill injection: matcher hit builds the skill block + emits trigger", async () => {
