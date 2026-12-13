@@ -4,6 +4,33 @@ All notable changes to **Loom Code** are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.7] - 2026-12-14
+
+### Fixed
+- **Custom providers honor canonical IDs and immutable built-ins.** `/baseurl`,
+  `/key`, `/models`, and `/doctor` resolve mixed-case IDs through the normalized
+  `customProviders` definition, and a custom entry can no longer shadow a
+  built-in provider. Re-merging custom providers preserves the active provider
+  object instead of replacing it.
+- **Skill approvals are bound to the canonical skill.** Permission prompts
+  resolve aliases to one skill ID, re-resolve that ID after the `preToolUse`
+  hook, and reject the call if the skill file changed while approval was
+  pending. Model-invoked skills respect `disable-model-invocation`, symlinked
+  skill files are ignored, and frontmatter values may follow a tab after `:`.
+- **Large `read` windows respect UTF-8 boundaries and late offsets.** The 4 MB
+  window tracks bytes while scanning, discards skipped lines without buffering
+  them, backs off partial UTF-8 sequences, and reads `offset` requests beyond
+  the old 4 MB prefix cap. Selected lines truncate without splitting emoji.
+- **Session saves recover after repository changes.** Project-root detection
+  invalidates its cache when the working directory becomes a repository, and
+  `/fork` waits for an in-flight save, rechecks for a running turn, and queues a
+  save retry if forking fails.
+
+### Tests
+- 54 interactive TUI tests, 434 unit tests (2 skipped) across 38 files, and the
+  full 9-scenario offline harness pass, including UTF-8 read-window and
+  canonical skill-approval coverage.
+
 ## [1.8.6] - 2026-12-08
 
 ### Added
