@@ -99,6 +99,7 @@ test("permissionArg extracts the right argument per tool", () => {
   expect(p.permissionArg("tool_search", { query: "browser" })).toBe("browser");
   expect(p.permissionArg("edit", { filePath: "src/a.js" }, "C:/proj")).toBe("C:/proj/src/a.js");
   expect(p.permissionArg("task", { agent: "explore" })).toBe("explore");
+  expect(p.permissionArg("skill", { id: "cad" })).toBe("cad");
   expect(p.permissionArg("skill", { name: "cad" })).toBe("cad");
   expect(p.permissionArg("websearch", { query: "hi" })).toBe("hi");
 });

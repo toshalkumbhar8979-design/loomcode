@@ -16,5 +16,10 @@ fs.mkdirSync(process.env.LOOM_CONFIG_DIR, { recursive: true });
 fs.writeFileSync(path.join(process.env.LOOM_CONFIG_DIR, "mcp.json"), JSON.stringify({
   servers: { "suite-local": { command: "echo", args: ["suite-mcp-ok"], enabled: true } },
 }, null, 2));
+// Seed one skill so /skills opens the picker and its footer link is rendered.
+const skillDir = path.join(process.env.LOOM_CONFIG_DIR, "skills", "suite-skill");
+fs.mkdirSync(skillDir, { recursive: true });
+fs.writeFileSync(path.join(skillDir, "SKILL.md"),
+  "---\nname: Suite Skill\ndescription: suite skill for modal coverage\n---\n\n# Suite skill\n");
 
 (globalThis as any).__LOOM_SUITE_HOME = dir;

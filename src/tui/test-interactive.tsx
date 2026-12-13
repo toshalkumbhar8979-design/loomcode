@@ -21,9 +21,10 @@ import {
   showToolDetails, setShowToolDetails, showThinking, setShowThinking,
   permission, requestPermission, toasts, setSuggestions, setAutoKind, setAutoIndex,
   setUserExpandedIdx, vimMode, vimNormal, autoPerm, pointer,
-  attachments, setAttachments, clearAttachments,
+  attachments, setAttachments, clearAttachments, sessionId,
 } from "./store.ts";
 import { setClipboardImageReaderForTest } from "./clipboard.ts";
+import { loadSession } from "../core/session-store.js";
 import { palette, setTheme, themeName, themeOptions, THEMES, WORDMARK, SPLASH_ART, ROBOT_FRAMES, VERSION } from "./design.ts";
 
 const strip = (s: string) => s.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, "").replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "");
@@ -184,6 +185,8 @@ await sleep(400);
   await sleep(200);
   const typingFrame = await waitForFrame(x => x.includes("##+  #@@@@@@@@####-"), "down-left composer gaze");
   console.assert(typingFrame.includes("##+  #@@@@@@@@####-"), "FAIL: robot did not look at composer");
+  console.assert(typingFrame.includes("█"), "FAIL: composer caret should be a solid block");
+  console.assert(!typingFrame.includes("\uFFFD"), "FAIL: composer caret contains a replacement glyph");
   setDraft("");
   await sleep(80);
   console.assert(themeOptions().length >= 5, "FAIL: expected at least five themes");
@@ -1010,6 +1013,114 @@ header("49: file tokens are inline entities and backspace removes the whole toke
   console.assert(input() === "", "FAIL: backspace should remove the whole file token");
   console.assert(attachments().length === 0, "FAIL: deleting a file token should remove its attachment");
   ok("file token + atomic backspace");
+}
+
+header("50: /attach adds a file token from a path");
+{
+  resetUi();
+  const file = path.join(process.env.LOOM_CONFIG_DIR || os.tmpdir(), "attach-me.txt");
+  fs.writeFileSync(file, "attached text\n");
+  await runSlash('/attach "' + file + '"');
+  await waitFor(() => attachments().length === 1 && input().includes("[ file 1: attach-me.txt ]"), "attach token");
+  console.assert(input() === "[ file 1: attach-me.txt ] ", "FAIL: /attach should insert a file token");
+  console.assert(attachments()[0]?.path === file, "FAIL: /attach should keep the source path");
+  setup.mockInput.pressBackspace();
+  await waitFor(() => input() === "" && attachments().length === 0, "attach token removal");
+  console.assert(input() === "" && attachments().length === 0, "FAIL: deleting the attach token should clear the attachment");
+  ok("/attach file token");
+}
+
+header("51: /fork branches the active session and keeps the original");
+{
+  resetUi();
+  getSession().conversationId = "fork-src-test";
+  getSession().messages = [{ role: "user", content: "branch me" }, { role: "assistant", content: "ok" }];
+  setMessages([{ role: "user", content: "branch me" }, { role: "assistant", content: "ok" }]);
+  await runSlash("/fork");
+  await waitFor(() => sessionId() && sessionId() !== "fork-src-test", "forked session id");
+  console.assert(sessionId() !== "fork-src-test", "FAIL: /fork should activate a new session id");
+  const forked = loadSession(sessionId());
+  const original = loadSession("fork-src-test");
+  console.assert(forked?.messages?.length === 2, "FAIL: fork should save the full transcript");
+  console.assert(original?.messages?.length === 2, "FAIL: original session should remain saved");
+  ok("forked transcript + original kept");
+}
+
+header("52: /doctor reports runtime, provider and project diagnostics");
+{
+  resetUi();
+  await runSlash("/doctor");
+  await waitFor(() => messages().some(m => m.role === "system" && String(m.content).includes("Loom Code Diagnostics")), "doctor report");
+  const report = String(messages().find(m => m.role === "system" && String(m.content).includes("Loom Code Diagnostics"))?.content || "");
+  console.assert(report.includes("Version: "), "FAIL: doctor should report the version");
+  console.assert(report.includes("Config: " + path.join(String(process.env.LOOM_CONFIG_DIR), "config.json")), "FAIL: doctor should honor LOOM_CONFIG_DIR");
+  console.assert(report.includes("Provider: "), "FAIL: doctor should report the provider");
+  console.assert(report.includes("Credential: "), "FAIL: doctor should report credential health");
+  console.assert(report.includes("Project: "), "FAIL: doctor should report the project type");
+  console.assert(report.includes("Session: "), "FAIL: doctor should report the session id");
+  ok("doctor diagnostics");
+}
+
+header("53: /skills opens the picker with the skills.sh link");
+{
+  resetUi();
+  await runSlash("/skills");
+  console.assert(modal()?.type === "select", "FAIL: /skills should open the skill picker");
+  const f = await waitForFrame(x => x.includes("Skills") && x.includes("skills.sh"), "skills picker + skills.sh footer");
+  console.assert(f.includes("suite-skill"), "FAIL: the installed skill should be listed by ID");
+
+  setup.mockInput.pressEnter();
+  await sleep(250);
+  console.assert((getSession().config.skillDisabled || []).includes("suite-skill"), "FAIL: toggling off should store the skill ID");
+  console.assert(!getSession().systemPrompt.includes("suite-skill"), "FAIL: toggling off should rebuild the prompt immediately");
+  await waitForFrame(x => x.includes("Skills") && x.includes("[off]"), "skills picker after toggle off");
+
+  setup.mockInput.pressEnter();
+  await sleep(250);
+  console.assert(!(getSession().config.skillDisabled || []).includes("suite-skill"), "FAIL: toggling on should remove the skill ID");
+  console.assert(getSession().systemPrompt.includes("suite-skill"), "FAIL: toggling on should rebuild the prompt immediately");
+  closeModal();
+  ok("skills picker, link, and live toggle");
+}
+
+header("54: custom OpenAI-compatible provider setup");
+{
+  resetUi();
+  const model = "AtomicChat/Qwen4-35B-A3B-Uncensored-AD-IQ2_XS";
+  await runSlash("/connect");
+  setup.mockInput.typeText("compatible");
+  await sleep(150);
+  const f = await waitForFrame(x => x.includes("OpenAI-compatible"), "custom provider row");
+  console.assert(f.includes("OpenAI-compatible"), "FAIL: custom provider row missing");
+  setup.mockInput.pressEnter();
+  await waitFor(() => String(modal()?.title || "").includes("OpenAI-compatible provider"), "provider name modal");
+  setup.mockInput.pasteBracketedText("Atomic Chat");
+  await sleep(120);
+  setup.mockInput.pressEnter();
+  await waitFor(() => String(modal()?.title || "").includes("Base URL for Atomic Chat"), "base URL modal");
+  setup.mockInput.pasteBracketedText("http://127.0.0.1:1337/v1");
+  await sleep(120);
+  setup.mockInput.pressEnter();
+  await waitFor(() => String(modal()?.title || "").includes("Model ID for Atomic Chat"), "model ID modal");
+  setup.mockInput.pasteBracketedText(model);
+  await sleep(120);
+  setup.mockInput.pressEnter();
+  await sleep(300);
+
+  const cfgFile = path.join(String(process.env.LOOM_CONFIG_DIR), "config.json");
+  const cfg = JSON.parse(fs.readFileSync(cfgFile, "utf8"));
+  console.assert(cfg.customProviders?.["atomic-chat"]?.name === "Atomic Chat", "FAIL: custom provider name not saved");
+  console.assert(cfg.customProviders?.["atomic-chat"]?.baseUrl === "http://127.0.0.1:1337/v1", "FAIL: custom base URL not saved");
+  console.assert((cfg.customProviders?.["atomic-chat"]?.models || []).includes(model), "FAIL: custom model not saved");
+  console.assert(cfg.provider === "atomic-chat", "FAIL: custom provider should become active");
+  console.assert(cfg.model?.["atomic-chat"] === model, "FAIL: custom model should become active");
+  console.assert(getSession().provider.active?.name === "atomic-chat", "FAIL: live session did not switch provider");
+  const { PROVIDERS } = require("../providers/index.js");
+  console.assert(PROVIDERS["atomic-chat"]?.models?.some((m: any) => m.id === model), "FAIL: custom model missing from provider registry");
+  console.assert(modal() === null, "FAIL: setup should close the modal when done");
+  const toast = toasts().map(x => String(x.text)).join("|");
+  console.assert(/Atomic Chat/.test(toast), "FAIL: custom setup toast missing, got: " + toast);
+  ok("custom provider wizard");
 }
 
 console.log("");

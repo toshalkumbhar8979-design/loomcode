@@ -83,40 +83,89 @@ function skillDirs() {
   return out;
 }
 
+function unquoteYaml(value) {
+  const s = String(value || '').trim();
+  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
+    return s.slice(1, -1);
+  }
+  return s;
+}
+
 function parseFrontmatter(text) {
-  const nameMatch = text.match(/^name:\s*(.+)$/m);
-  const descMatch = text.match(/^description:\s*(.+)$/m);
-  return {
-    name: nameMatch ? nameMatch[1].trim() : null,
-    description: descMatch ? descMatch[1].trim() : '',
+  const src = String(text || '').replace(/^\uFEFF/, '');
+  const blockMatch = src.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
+  const block = blockMatch ? blockMatch[1] : '';
+  const scalar = (key) => {
+    const m = block.match(new RegExp('^' + key + ':\\s*(.*)$', 'm'));
+    return m ? unquoteYaml(m[1]).trim() : '';
   };
+  let description = scalar('description');
+  if (!description || /^[>|][-+]?$/.test(description)) {
+    const dm = block.match(/^description:\s*([>|])([-+]?)\s*\r?\n((?:[ \t]+.*(?:\r?\n|$))+)/m);
+    if (dm) {
+      const lines = dm[3].split(/\r?\n/).map((l) => l.replace(/^[ \t]+/, '')).filter(Boolean);
+      description = dm[1] === '|' ? lines.join('\n') : lines.join(' ');
+    }
+  }
+  const name = scalar('name');
+  const disable = /^disable-model-invocation:\s*true\s*$/mi.test(block);
+  const autoinvoke = /^\s*opencode\/autoinvoke:\s*false\s*$/mi.test(block);
+  return {
+    name: name || null,
+    description,
+    disableModelInvocation: disable || autoinvoke,
+  };
+}
+
+function addDiscoveredSkill(out, file, id, source) {
+  let raw = '';
+  try { raw = fs.readFileSync(file, 'utf8').slice(0, 8192); } catch { return; }
+  const meta = parseFrontmatter(raw);
+  out.push({
+    id,
+    name: meta.name || id,
+    dir: path.dirname(file),
+    file,
+    description: meta.description || '(no description)',
+    source,
+    disableModelInvocation: !!meta.disableModelInvocation,
+    flat: path.basename(file) !== 'SKILL.md',
+  });
+}
+
+function scanSkillRoot(dir, source, depth, out) {
+  let entries;
+  try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+  if (depth > 0) {
+    const skillMd = path.join(dir, 'SKILL.md');
+    if (fs.existsSync(skillMd)) {
+      addDiscoveredSkill(out, skillMd, path.basename(dir), source);
+    }
+  }
+  for (const e of entries) {
+    if (e.name.startsWith('.') || e.name === 'node_modules' || e.isSymbolicLink()) continue;
+    const full = path.join(dir, e.name);
+    if (e.isDirectory()) {
+      if (depth < 6) scanSkillRoot(full, source, depth + 1, out);
+    } else if (depth === 0 && e.isFile() && e.name !== 'SKILL.md' && /\.md$/i.test(e.name)) {
+      addDiscoveredSkill(out, full, e.name.replace(/\.md$/i, ''), source);
+    }
+  }
 }
 
 function listSkills() {
   const found = [];
-  for (const dir of skillDirs()) {
-    let entries;
-    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { continue; }
-    for (const e of entries) {
-      if (!e.isDirectory()) continue;
-      const skillMd = path.join(dir, e.name, 'SKILL.md');
-      if (!fs.existsSync(skillMd)) continue;
-      let raw = '';
-      try { raw = fs.readFileSync(skillMd, 'utf8').slice(0, 4000); } catch { continue; }
-      const meta = parseFrontmatter(raw);
-      found.push({
-        name: meta.name || e.name,
-        dir: path.join(dir, e.name),
-        description: meta.description || '(no description)',
-        source: dir === globalSkillsDir() ? 'global' : (dir === agentsSkillsDir() ? 'agents' : 'project'),
-      });
-    }
+  for (const root of skillDirs()) {
+    const source = root === globalSkillsDir() ? 'global' : (root === agentsSkillsDir() ? 'agents' : 'project');
+    scanSkillRoot(root, source, 0, found);
   }
-  return found;
+  const byId = new Map();
+  for (const skill of found) byId.set(skill.id, skill);
+  return Array.from(byId.values());
 }
 
 function isInstalled(name) {
-  return listSkills().some((s) => s.name === name || path.basename(s.dir) === name);
+  return listSkills().some((s) => s.id === name || s.name === name || path.basename(s.dir) === name);
 }
 
 function installFrom(srcDir, targetName) {
@@ -215,8 +264,21 @@ function installSkill(name, targetName, opts, git) {
 function removeSkill(name) {
   // Only ~/.loom/skills is writable; agents-dir and project-dir skills are
   // read-only and must never be deleted from here.
-  const p = path.join(globalSkillsDir(), name);
-  if (fs.existsSync(p)) {
+  const safe = safeSkillName(name);
+  const match = listSkills().find((s) => s.id === name || s.name === name || path.basename(s.dir) === name);
+  const candidates = [];
+  if (match) {
+    if (match.source !== 'global') {
+      return { error: 'Skill "' + match.id + '" is read-only (' + match.source + ').' };
+    }
+    candidates.push(match.flat ? match.file : match.dir);
+  }
+  if (safe) {
+    candidates.push(path.join(globalSkillsDir(), safe));
+    candidates.push(path.join(globalSkillsDir(), safe + '.md'));
+  }
+  for (const p of candidates) {
+    if (!fs.existsSync(p)) continue;
     fs.rmSync(p, { recursive: true, force: true });
     return { removed: p };
   }

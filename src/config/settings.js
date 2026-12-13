@@ -56,6 +56,7 @@ const DEFAULTS = {
   budgetLevel: 'auto', // free | cheap | best | auto (explicit picks)
   apiKeys: {},
   customEndpoints: {},
+  customProviders: {},
   recentModels: [],
   skillDisabled: [],
   // OpenCode-style formatters / LSP. false = disabled (default). true = enable
@@ -84,7 +85,7 @@ function ensureLoomDir() {
 // config that customizes one provider keeps the defaults for every other one.
 function mergeConfig(raw) {
   const out = { ...DEFAULTS, ...(raw && typeof raw === 'object' ? raw : {}) };
-  for (const key of ['model', 'baseUrls', 'apiKeys', 'customEndpoints']) {
+  for (const key of ['model', 'baseUrls', 'apiKeys', 'customEndpoints', 'customProviders']) {
     const base = DEFAULTS[key];
     const over = raw && typeof raw === 'object' ? raw[key] : null;
     if (base && typeof base === 'object' && !Array.isArray(base)) {
@@ -159,18 +160,29 @@ function getBaseUrl(provider) {
     google: ['GOOGLE_BASE_URL'],
     openrouter: ['OPENROUTER_BASE_URL'],
     tokenrouter: ['TOKENROUTER_BASE_URL'],
+    local: ['LOCAL_BASE_URL'],
   };
   for (const env of (envMap[provider] || [])) {
     if (process.env[env]) return process.env[env];
   }
   const cfg = loadConfig();
-  return cfg.baseUrls?.[provider] || cfg.customEndpoints?.[provider] || DEFAULTS.baseUrls?.[provider] || null;
+  return cfg.customProviders?.[provider]?.baseUrl
+    || cfg.baseUrls?.[provider]
+    || cfg.customEndpoints?.[provider]
+    || DEFAULTS.baseUrls?.[provider]
+    || null;
 }
 
 function setBaseUrl(provider, url) {
   const config = loadConfig();
-  config.baseUrls = config.baseUrls || {};
-  config.baseUrls[provider] = url;
+  const custom = config.customProviders?.[provider];
+  if (custom) {
+    custom.baseUrl = url;
+    if (config.baseUrls) delete config.baseUrls[provider];
+  } else {
+    config.baseUrls = config.baseUrls || {};
+    config.baseUrls[provider] = url;
+  }
   saveConfig(config);
 }
 
@@ -194,6 +206,7 @@ function hasApiKey(provider) {
   if (provider === 'local') return true;
   const { envNamesFor } = require('../providers/registry');
   const cfg = loadConfig();
+  if (cfg.customProviders?.[provider]) return true;
   if (cfg.apiKeys?.[provider]) return true;
   try {
     if (require('../auth').hasAuth(provider)) return true;

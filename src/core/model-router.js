@@ -2,7 +2,7 @@
 // Levels: free (only $0 models) · cheap (free + low-cost) · best (anything) ·
 // auto (explicit provider/model picks, no routing). Only providers with a
 // configured key are considered, so the router never bricks on a missing key.
-const { PROVIDERS, PROVIDER_ORDER, getModelMeta } = require('../providers/index.js');
+const { PROVIDERS, PROVIDER_ORDER, getModelMeta, isCustomProvider } = require('../providers/index.js');
 const { getRecentModels, hasApiKey } = require('../config/settings');
 
 const LEVELS = ['free', 'cheap', 'best', 'auto'];
@@ -32,7 +32,7 @@ function matchesLevel(meta, level) {
 function usableModels() {
   const out = [];
   for (const p of PROVIDER_ORDER) {
-    if (p === 'local') continue;
+    if (p === 'local' || isCustomProvider(p)) continue;
     if (!hasApiKey(p)) continue;
     for (const m of (PROVIDERS[p] && PROVIDERS[p].models) || []) {
       out.push({ provider: p, model: m.id, meta: m });

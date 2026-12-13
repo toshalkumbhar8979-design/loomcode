@@ -369,7 +369,7 @@ export function modelOptionsForProvider(provider: string) {
 
 export function allModelOptions() {
   const out: any[] = [];
-  const { getRecentModels, hasApiKey } = require("../config/settings.js");
+  const { getRecentModels, hasApiKey, loadConfig } = require("../config/settings.js");
   const { BUILTIN_PROVIDERS } = require("../providers/index.js");
   const recents = getRecentModels();
   const seen = new Set<string>();
@@ -400,7 +400,7 @@ export function allModelOptions() {
       out.push({ label: m.name, value: m.id, provider: p, tags: m.tags });
     }
   }
-  out.push({ label: "(custom model ID)", value: "__custom__" });
+  out.push({ label: "(custom model ID)", value: "__custom__", provider: loadConfig().provider });
   return out;
 }
 
@@ -440,11 +440,18 @@ export function patchLastMessage(patch: any) {
   setMessages(l => {
     const i = l.length - 1;
     if (i < 0) return l;
-    return l.map((m, j) => j === i ? { ...m, ...patch } : m);
+    const next = l.slice();
+    next[i] = { ...l[i], ...patch };
+    return next;
   });
 }
 export function patchMessageAt(idx: number, patch: any) {
-  setMessages(l => l.map((m, i) => (i === idx ? { ...m, ...patch } : m)));
+  setMessages(l => {
+    if (idx < 0 || idx >= l.length) return l;
+    const next = l.slice();
+    next[idx] = { ...l[idx], ...patch };
+    return next;
+  });
 }
 
 // Matches bare markers ("[x] task") AND markdown checklist lines
@@ -610,7 +617,10 @@ export const SLASH_LIST: SlashCmd[] = [
   { cmd: "continue", desc: "Resume the last session" },
   { cmd: "review", desc: "Review changes", args: "[commit|branch|pr]", featured: true },
   { cmd: "security", desc: "Security audit", args: "[path|commit|deps]", featured: true },
-  { cmd: "update", desc: "Check npm for a newer version", featured: true },
+  { cmd: "fork", desc: "Fork the current session" },
+  { cmd: "attach", desc: "Attach a file by path", args: "<path>" },
+  { cmd: "update", desc: "Check for a newer version", featured: true },
+  { cmd: "doctor", desc: "Run diagnostics" },
 ];
 
 // ─── TUI prefs ───

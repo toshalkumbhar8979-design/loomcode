@@ -2,7 +2,7 @@
 // styles) that the TUI renders as boxed, width-fitted tables.
 // Runs with:  bun test src/tui/markdown.test.ts
 import { test, expect } from "bun:test";
-import { parseMarkdown } from "./markdown.tsx";
+import { parseMarkdown, highlightCode } from "./markdown.tsx";
 
 test("parses a pipe table with alignment and inline styles", () => {
   const md = [
@@ -42,6 +42,33 @@ test("keeps escaped pipes inside a table cell", () => {
 test("does not treat a pipe line without a divider as a table", () => {
   const lines = parseMarkdown("a | b\nc | d");
   expect(lines.every((l: any) => l.kind === "text")).toBe(true);
+});
+
+test("streaming appends reuse stable block objects", () => {
+  const first = parseMarkdown("alpha\nbeta");
+  const next = parseMarkdown("alpha\nbeta\ngamma");
+  expect(next[0]).toBe(first[0]);
+  expect(next[1]).toBe(first[1]);
+  expect(next[2]).not.toBe(first[1]);
+
+  const codeFirst = parseMarkdown("```js\nlet x = 1\n```\ntail");
+  const codeNext = parseMarkdown("```js\nlet x = 1\n```\ntail\nmore");
+  expect(codeNext[0]).toBe(codeFirst[0]);
+  expect(codeNext[1]).toBe(codeFirst[1]);
+});
+
+test("identical lines stay distinct objects for keyed rendering", () => {
+  const lines = parseMarkdown("same\nsame");
+  expect(lines[0]).not.toBe(lines[1]);
+  const code = highlightCode("same\nsame", "js");
+  expect(code[0]).not.toBe(code[1]);
+});
+
+test("streaming code appends reuse earlier tokenized rows", () => {
+  const first = highlightCode("const a = 1", "js");
+  const next = highlightCode("const a = 1\nconst b = 2", "js");
+  expect(next[0]).toBe(first[0]);
+  expect(next[1]).not.toBe(first[0]);
 });
 
 test("pads short rows and ignores extra cells", () => {

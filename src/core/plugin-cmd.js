@@ -36,9 +36,13 @@ function skillHelp() {
     '  /skills                    List installed skills',
     '  /skills install <dir|git>  Install a skill (local folder or git URL)',
     '  /skills install <git-url> --trust   Approve + install a remote skill (pinned to its commit)',
-    '  /skills remove <name>      Uninstall a skill',
+    '  /skills remove <id>        Uninstall a skill',
     '',
-    'Skills live in ~/.loom/skills and are injected into the system prompt',
+    'Skills are discovered from ~/.loom/skills, ~/.agents/skills, and .loom/skills.',
+    'The model sees each skill ID and description, then loads one with the skill tool',
+    'only when it clearly applies to the task.',
+    '',
+    'Browse more skills at https://skills.sh',
   ].join('\n');
 }
 
@@ -49,10 +53,13 @@ function listSkillsText() {
   const disabled = (loadConfig().skillDisabled || []);
   const lines = ['Installed skills (' + skills.length + '):', ''];
   for (const s of skills) {
-    const status = disabled.includes(s.name) ? 'OFF' : 'ON';
-    lines.push('  [' + status + '] ' + s.name.padEnd(26) + ' [' + s.source + ']  ' + s.description);
+    const id = s.id || s.name;
+    const status = disabled.includes(id) || disabled.includes(s.name) ? 'OFF' : 'ON';
+    const label = s.name && s.name !== id ? id + ' (' + s.name + ')' : id;
+    const description = String(s.description || '').replace(/\s+/g, ' ').trim();
+    lines.push('  [' + status + '] ' + label.padEnd(26) + ' [' + s.source + ']  ' + description);
   }
-  lines.push('', 'Toggle via /skills modal, or add the name to config.json skillDisabled[].');
+  lines.push('', 'Toggle via /skills modal, or add the ID to config.json skillDisabled[].', 'Browse more skills at https://skills.sh');
   return lines.join('\n');
 }
 
@@ -104,7 +111,7 @@ function installSkillCmd(args) {
 
 function removeSkillCmd(args) {
   const name = args[0];
-  if (!name) return 'Usage: /skills remove <name>';
+  if (!name) return 'Usage: /skills remove <id>';
   const res = removeSkill(name);
   return res.error ? res.error : 'Removed skill: ' + res.removed;
 }

@@ -245,7 +245,7 @@ export function LoomBar(props: { splash?: boolean }) {
             <box flexGrow={1} flexDirection="column" justifyContent="center">
               <text>
                 <span style={{ fg: ui.primary }}>{"> "}</span>
-                <span style={{ fg: showCursor() ? ui.primary : ui.bgInput }}>{"█"}</span>
+                <span style={{ fg: showCursor() ? ui.primary : ui.bgInput }}>{GLYPH.caret}</span>
                 <span style={{ fg: ui.fgMuted }}>{"Ask anything..."}</span>
               </text>
             </box>
@@ -291,7 +291,7 @@ export function LoomBar(props: { splash?: boolean }) {
                     <span>{g.text}</span>
                   ))}
                   <span style={{ fg: cursorInSel ? (showCursor() ? ui.bgPanel : ui.primary) : (showCursor() ? ui.primary : ui.bgInput), bg: cursorInSel ? ui.primary : undefined }}>
-                    {"�-^"}
+                    {GLYPH.caret}
                   </span>
                 </text>
               </box>

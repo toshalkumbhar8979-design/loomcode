@@ -84,7 +84,8 @@ function mimeForPath(file) {
  * @returns {boolean}
  */
 function looksBinary(bytes) {
-  const sample = Buffer.from(bytes).subarray(0, 8192);
+  const view = bytes instanceof Uint8Array ? bytes : Buffer.from(bytes);
+  const sample = view.subarray(0, 8192);
   if (sample.includes(0)) return true;
   let bad = 0;
   for (const b of sample) {

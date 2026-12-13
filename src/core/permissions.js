@@ -392,7 +392,7 @@ class PermissionManager {
         const first = Array.isArray(inp.tasks) && inp.tasks[0] ? inp.tasks[0] : {};
         return String(first.agent ?? 'batch');
       }
-      case 'skill': return String(inp.name ?? inp.skill ?? '');
+      case 'skill': return String(inp.id ?? inp.name ?? inp.skill ?? '');
       case 'lsp': return String(inp.query ?? '');
       case 'question':
       case 'ask': return String(inp.question ?? inp.text ?? '');

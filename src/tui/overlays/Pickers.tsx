@@ -11,6 +11,8 @@ import {
   vimMode, toggleVim,
 } from "../store.ts";
 import { loadConfig, saveConfig, getBaseUrl, setBaseUrl } from "../../config/settings.js";
+import { BUILTIN_PROVIDERS, mergeCustomProviders, isCustomProvider } from "../../providers/index.js";
+import { customProviderId, normalizeBaseUrl } from "../../providers/custom.js";
 import { saveCredential } from "../../auth/store.js";
 import { hasAuth } from "../../auth/index.js";
 import * as kbs from "../keybinds.ts";
@@ -23,8 +25,18 @@ export function ProviderPicker() {
     value: p,
     sub: PROVIDERS[p]?.models?.length ? String(PROVIDERS[p].models.length) + " models" : undefined,
   }));
+  opts.push({
+    label: "+ OpenAI-compatible...",
+    value: "__custom_provider__",
+    sub: "Ollama, LM Studio, vLLM",
+  });
   const pick = (val: any) => {
     const p = String(val);
+    if (p === "__custom_provider__") {
+      closeModal();
+      openCustomProviderSetup();
+      return;
+    }
     const sess = getSession();
     const cfg = loadConfig();
     const modelId = cfg.model?.[p] || (PROVIDERS[p]?.models?.[0]?.id);
@@ -32,7 +44,7 @@ export function ProviderPicker() {
     else { cfg.provider = p; saveConfig(cfg); }
     closeModal(); refreshProviderState();
     showToast("Provider: " + (PROVIDER_LABELS[p] || p), "ok");
-    setTimeout(() => openKeyModal(p), 100);
+    if (p !== "local" && !isCustomProvider(p)) setTimeout(() => openKeyModal(p), 100);
   };
   return <SelectModal title="Connect Provider" options={opts} searchable={true} onPick={pick} />;
 }
@@ -85,8 +97,12 @@ export function openBaseUrlEditor(provider: string) {
     placeholder: "Current: " + cur,
     onPick(val: string) {
       if (!val.trim()) { closeModal(); return; }
-      setBaseUrl(provider, val.trim()); closeModal();
-      showToast("Base URL: " + val.trim());
+      const next = isCustomProvider(provider) ? normalizeBaseUrl(val) : val.trim();
+      if (!next) { showToast("Enter an http(s) base URL", "error"); return; }
+      setBaseUrl(provider, next);
+      if (isCustomProvider(provider)) mergeCustomProviders();
+      closeModal();
+      showToast("Base URL: " + next, "ok");
     },
   });
 }
@@ -97,10 +113,82 @@ export function openCustomModelId(provider?: string) {
     type: "input", title: "Custom model ID for " + (PROVIDER_LABELS[pv] || pv),
     placeholder: "e.g. deepseek-ai/deepseek-v4-flash",
     onPick(val: string) {
-      if (!val.trim()) { closeModal(); return; }
-      const c = loadConfig(); c.provider = pv; c.model = c.model || {}; c.model[pv] = val.trim();
-      saveConfig(c); refreshProviderState(); closeModal();
-      showToast("Model: " + pv + " -> " + val.trim(), "ok");
+      const modelId = val.trim();
+      if (!modelId) { closeModal(); return; }
+      const c = loadConfig();
+      if (c.customProviders?.[pv]) {
+        const prev = c.customProviders[pv];
+        prev.models = Array.from(new Set([...(Array.isArray(prev.models) ? prev.models : []), modelId]));
+        saveConfig(c);
+        mergeCustomProviders();
+      }
+      getSession().setModel(pv, modelId);
+      refreshProviderState(); closeModal();
+      showToast("Model: " + pv + " -> " + modelId, "ok");
+    },
+  });
+}
+
+export function openCustomProviderSetup() {
+  const save = (name: string, baseUrl: string, modelId: string) => {
+    const cfg = loadConfig();
+    cfg.customProviders = cfg.customProviders || {};
+    let id = customProviderId(name);
+    if (BUILTIN_PROVIDERS.includes(id)) {
+      const stem = id;
+      let n = 2;
+      do { id = stem + "-" + n++; } while (BUILTIN_PROVIDERS.includes(id));
+    }
+    const prev = cfg.customProviders[id] || {};
+    const models = Array.from(new Set([
+      ...(Array.isArray(prev.models) ? prev.models : []),
+      modelId,
+    ]));
+    cfg.customProviders[id] = { name, baseUrl, models };
+    if (cfg.baseUrls) delete cfg.baseUrls[id];
+    saveConfig(cfg);
+    mergeCustomProviders();
+    getSession().setModel(id, modelId);
+    refreshProviderState();
+    closeModal();
+    showToast("Provider: " + name + " -> " + modelId, "ok");
+  };
+  const stepModel = (name: string, baseUrl: string) => {
+    openModal({
+      type: "input",
+      title: "Model ID for " + name,
+      placeholder: "e.g. AtomicChat/Qwen4-35B-A3B-Uncensored-AD-IQ2_XS",
+      onPick(val: string) {
+        const modelId = val.trim();
+        if (!modelId) { showToast("Enter a model ID", "error"); stepModel(name, baseUrl); return; }
+        save(name, baseUrl, modelId);
+      },
+    });
+  };
+  const stepBaseUrl = (name: string, initial = "") => {
+    openModal({
+      type: "input",
+      title: "Base URL for " + name,
+      placeholder: "http://127.0.0.1:1337/v1",
+      value: initial,
+      onPick(val: string) {
+        const baseUrl = normalizeBaseUrl(val);
+        if (!baseUrl) {
+          showToast("Enter an http(s) base URL", "error");
+          stepBaseUrl(name, val.trim());
+          return;
+        }
+        stepModel(name, baseUrl);
+      },
+    });
+  };
+  openModal({
+    type: "input",
+    title: "Add OpenAI-compatible provider",
+    placeholder: "Name (e.g. Atomic Chat)",
+    onPick(val: string) {
+      const name = val.trim() || "Custom";
+      stepBaseUrl(name);
     },
   });
 }
@@ -112,6 +200,7 @@ export function SelectModal(props: {
   searchable?: boolean;
   onCancel?: () => void;
   onPreview?: (value: any) => void;
+  footer?: string;
 }) {
   const LABEL_MAX = 26, SUB_MAX = 20;
   const [index, setIndex] = createSignal(0);
@@ -226,7 +315,7 @@ export function SelectModal(props: {
   return (
     <ModalFrame title={props.title}
       subtitle={(props.searchable ? "search: " + (q() || "_") + rangeSub() : rangeSub())}
-      footer={nav.prev + "/" + nav.next + " nav · " + nav.submit + " select · " + nav.cancel + " cancel"}>
+      footer={nav.prev + "/" + nav.next + " nav · " + nav.submit + " select · " + nav.cancel + " cancel" + (props.footer ? " · " + props.footer : "")}>
       <box onMouseScroll={scrollBy} height={12} flexShrink={0}>
         {win().items.map((opt: any, i: number) => {
           const abs = win().start + i;

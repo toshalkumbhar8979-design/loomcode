@@ -3,7 +3,7 @@
 // Snapshot BEFORE a write/edit/bash tool runs, then record AFTER to build the diff.
 const fs = require('fs');
 const path = require('path');
-const { execSync } = require('child_process');
+const { execFile } = require('child_process');
 const { diffLines } = require('diff');
 
 const cwd = process.cwd();
@@ -80,7 +80,9 @@ export function snapshotAfter(filePath) {
 // install, scaffolders, …). Snapshot the repo state before the call, then
 // diff after it: git repos use `git diff` (accurate, no content copies);
 // non-git directories snapshot small file contents + mtimes.
-let bashBefore = null; // { git: bool, files: Map<abs, {content|null, mtimeMs, size}>, untracked: Set<abs> }
+// Keyed by tool call id: parallel bash calls each get their own baseline.
+/** @type {Map<string, any>} */
+const bashSnapshots = new Map();
 
 function walkFiles(root, depth, out) {
   if (depth > 5 || out.length > 400) return;
@@ -94,12 +96,22 @@ function walkFiles(root, depth, out) {
   }
 }
 
+/**
+ * Async git runner: a large `git status`/`git diff` no longer blocks the TUI
+ * event loop while the command runs.
+ * @param {string[]} args
+ * @returns {Promise<string|null>}
+ */
 function git(args) {
-  try {
-    return execSync('git ' + args, { cwd: process.cwd(), encoding: 'utf8', timeout: 10000, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
-  } catch {
-    return null;
-  }
+  return new Promise((resolve) => {
+    execFile('git', args, {
+      cwd: process.cwd(),
+      encoding: 'utf8',
+      timeout: 10000,
+      maxBuffer: 10 * 1024 * 1024,
+      windowsHide: true,
+    }, (err, stdout) => resolve(err ? null : stdout));
+  });
 }
 
 // Read-only shell commands cannot change the working tree, so their `git
@@ -116,20 +128,25 @@ export function isReadOnlyBash(command) {
   return READ_ONLY_CMD.test(cmd) || READ_ONLY_GIT.test(cmd);
 }
 
-export function snapshotBashBefore(command) {
+/**
+ * @param {string} [command]
+ * @param {string} [key]
+ * @returns {Promise<boolean>}
+ */
+export async function snapshotBashBefore(command, key = 'default') {
   if (command && isReadOnlyBash(command)) {
-    bashBefore = null;
+    bashSnapshots.delete(key);
     return false;
   }
-  const isGit = git('rev-parse --is-inside-work-tree') === 'true';
+  const isGit = String(await git(['rev-parse', '--is-inside-work-tree']) || '').trim() === 'true';
   const files = new Map();
   if (isGit) {
     const untracked = new Set();
-    const st = git('status --porcelain');
+    const st = await git(['status', '--porcelain']);
     for (const line of String(st || '').split('\n')) {
       if (/^\?\?/.test(line)) untracked.add(path.resolve(cwd, line.slice(3).trim()));
     }
-    bashBefore = { git: true, files, untracked };
+    bashSnapshots.set(key, { git: true, files, untracked });
   } else {
     const list = [];
     walkFiles(cwd, 0, list);
@@ -141,24 +158,39 @@ export function snapshotBashBefore(command) {
         files.set(f, { content, mtimeMs: st.mtimeMs, size: st.size });
       } catch {}
     }
-    bashBefore = { git: false, files, untracked: new Set() };
+    bashSnapshots.set(key, { git: false, files, untracked: new Set() });
   }
   return isGit;
 }
 
-// After the bash tool finished, return diffs for everything it changed.
-export function diffBashAfter() {
-  if (!bashBefore) return [];
+/**
+ * Drop a pending bash baseline without paying for a git diff.
+ * @param {string} [key]
+ * @returns {void}
+ */
+export function discardBashSnapshot(key = 'default') {
+  bashSnapshots.delete(key);
+}
+
+/**
+ * After the bash tool finished, return diffs for everything it changed.
+ * @param {string} [key]
+ * @returns {Promise<Array<any>>}
+ */
+export async function diffBashAfter(key = 'default') {
+  const before = bashSnapshots.get(key);
+  bashSnapshots.delete(key);
+  if (!before) return [];
   const out = [];
-  if (bashBefore.git) {
-    const diffText = git('diff --no-color --no-ext-diff') || '';
+  if (before.git) {
+    const diffText = await git(['diff', '--no-color', '--no-ext-diff']) || '';
     for (const d of parseGitDiff(diffText)) out.push(d);
     // New untracked files → all-added diffs.
-    const st = git('status --porcelain') || '';
+    const st = await git(['status', '--porcelain']) || '';
     for (const line of st.split('\n')) {
       if (!/^\?\?/.test(line)) continue;
       const abs = path.resolve(cwd, line.slice(3).trim());
-      if (bashBefore.untracked.has(abs)) continue; // was already there
+      if (before.untracked.has(abs)) continue; // was already there
       const d = buildFileDiff(abs, null, readFileOrNull(abs));
       if (d.added || d.removed) out.push(d);
     }
@@ -174,21 +206,20 @@ export function diffBashAfter() {
     }
     // Changed or deleted files.
     const changed = [];
-    for (const [abs, st] of bashBefore.files) {
+    for (const [abs, st] of before.files) {
       const cur = now.get(abs);
       if (!cur || cur.mtimeMs !== st.mtimeMs || cur.size !== st.size) changed.push(abs);
     }
     for (const abs of now.keys()) {
-      if (!bashBefore.files.has(abs)) changed.push(abs); // newly created
+      if (!before.files.has(abs)) changed.push(abs); // newly created
     }
     for (const abs of changed) {
-      const before = bashBefore.files.get(abs)?.content;
+      const beforeText = before.files.get(abs)?.content;
       const after = readFileOrNull(abs);
-      const d = buildFileDiff(abs, before, after);
+      const d = buildFileDiff(abs, beforeText, after);
       if (d.added || d.removed) out.push(d);
     }
   }
-  bashBefore = null;
   return out;
 }
 
@@ -341,7 +372,7 @@ export function toSideBySide(lines) {
   return out;
 }
 
-export function clearFileDiffs() { edits.clear(); }
+export function clearFileDiffs() { edits.clear(); bashSnapshots.clear(); }
 export function getFileDiffs() {
   const out = [];
   for (const [abs, e] of edits) {

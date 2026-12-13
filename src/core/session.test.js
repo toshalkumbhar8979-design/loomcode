@@ -222,6 +222,35 @@ test("runTurn: executes tool calls in order, then finishes", async () => {
   expect(toolEvents).toEqual(["call:todowrite", "result:todowrite"]);
 });
 
+test("runTurn: awaits async tool observer callbacks", async () => {
+  const s = freshSession();
+  let calls = 0;
+  const toolEvents = [];
+  s.getResponse = async () => {
+    calls++;
+    if (calls === 1) {
+      return {
+        type: "assistant",
+        content: "",
+        toolCalls: [{ id: "t1", name: "todowrite", input: { todos: [] } }],
+      };
+    }
+    return { type: "assistant", content: "done", toolCalls: [] };
+  };
+  const res = await s.runTurn({
+    onTool: async (name) => {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      toolEvents.push("call:" + name);
+    },
+    onToolResult: async (name) => {
+      await new Promise((resolve) => setTimeout(resolve, 1));
+      toolEvents.push("result:" + name);
+    },
+  });
+  expect(res.type).toBe("text");
+  expect(toolEvents).toEqual(["call:todowrite", "result:todowrite"]);
+});
+
 test("runTurn: permission prompt denied blocks the bash call", async () => {
   const s = freshSession();
   // bash defaults to allow now (dangerous commands still ask) — pin an
@@ -685,29 +714,42 @@ test("sendUserMessage: attachments stay on the user row", async () => {
   expect(row.attachments).toEqual(attachments);
 });
 
-test("skill injection: matcher hit builds the skill block + emits trigger", async () => {
+test("sendUserMessage: skills are model-driven, not keyword-triggered", async () => {
   const s = freshSession();
   s.runTurn = async () => ({ type: "text", content: "ok" });
-  s._skillMatcher = () => [{ name: "gcode expert", instructions: "Follow G-code rules." }];
   const seen = [];
   const off = events.on("trigger:skill", (d) => seen.push(d.skills));
-  const res = await s.sendUserMessage("slice this to gcode", {});
+  const res = await s.sendUserMessage("slice this to gcode and update the CAD model", {});
   off();
   expect(res.type).toBe("text");
-  expect(s._activeSkill).toEqual(["gcode expert"]);
-  expect(s._skillBlock).toContain("[Active skill for this turn: gcode expert]");
-  expect(s._skillBlock).toContain("Follow G-code rules.");
-  expect(seen).toEqual([["gcode expert"]]);
+  expect(s._activeSkill).toEqual([]);
+  expect(seen).toEqual([]);
 });
 
-test("skill injection: disabled skills are filtered out", async () => {
+test("loadSkills: lists enabled IDs and hides disabled or model-hidden skills", () => {
   const s = freshSession();
-  s.config.skillDisabled = ["gcode expert"];
-  s.runTurn = async () => ({ type: "text", content: "ok" });
-  s._skillMatcher = () => [{ name: "gcode expert", instructions: "Follow G-code rules." }];
-  await s.sendUserMessage("slice this to gcode", {});
-  expect(s._activeSkill).toEqual([]);
-  expect(s._skillBlock).toBe("");
+  const root = path.join(CFG_TMP, "skills");
+  const write = (id, content) => {
+    const dir = path.join(root, id);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "SKILL.md"), content, "utf8");
+  };
+  write("demo-skill", "---\nname: demo-skill\ndescription: demo instructions\n---\n\nbody\n");
+  write("display-skill", "---\nname: Nice Name\ndescription: display name test\n---\n\nbody\n");
+  write("hidden-skill", "---\nname: hidden-skill\ndescription: hidden from model\ndisable-model-invocation: true\n---\n\nbody\n");
+  try {
+    s.config.skillDisabled = [];
+    const text = s.loadSkills();
+    expect(text).toContain("- demo-skill: demo instructions");
+    expect(text).toContain("- display-skill (Nice Name): display name test");
+    expect(text).not.toContain("hidden-skill");
+    s.config.skillDisabled = ["demo-skill"];
+    const off = s.loadSkills();
+    expect(off).not.toContain("- demo-skill:");
+    expect(off).toContain("- display-skill (Nice Name):");
+  } finally {
+    try { fs.rmSync(root, { recursive: true, force: true }); } catch {}
+  }
 });
 
 test("recordUsage: openai-style usage accrues tokens + cost", () => {

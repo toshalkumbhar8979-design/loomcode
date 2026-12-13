@@ -22,7 +22,7 @@ An AI-powered coding agent for the terminal with multi-provider support and a fu
 - Build / Plan / Chat modes 
 - OpenCode-style agents — primary agents (`build`/`plan`/`chat`) plus delegating subagents (`explore`, `scout`, `general`) invoked automatically via the `task` tool or manually via `@agent` mentions
 - LOOM.md / AGENTS.md project memory (cwd + parent directories) 
-- Multi-provider: Anthropic, OpenAI, NVIDIA, Google Gemini, OpenRouter, Local (Ollama) — with automatic retries (Retry-After aware), rate-limit waits, quota-driven model switching, and compact-and-retry on context overflow
+- Multi-provider: Anthropic, OpenAI, NVIDIA, Google Gemini, OpenRouter, Local (Ollama), and custom OpenAI-compatible servers (LM Studio, vLLM, Atomic Chat, …) — with automatic retries (Retry-After aware), rate-limit waits, quota-driven model switching, and compact-and-retry on context overflow
 - Built-in tools: read, write, edit (multi-edit), bash (timeouts + interrupt), grep/glob (ripgrep-accelerated), repo_map (ranked file/symbol map), tool_search (loads deferred schemas), webfetch, todowrite, todoread, tasks — results capped at 100k chars
 - Adaptive tool schemas: optional built-ins and MCP tools load on demand through `tool_search`, keeping requests lean when servers expose many tools
 - Opt-in formatter + LSP verification: `formatter: true` formats writes/edits; `lsp: true` appends fresh diagnostics to the same tool result so the agent fixes type/lint errors in the same turn
@@ -43,7 +43,7 @@ An AI-powered coding agent for the terminal with multi-provider support and a fu
 
 - **[bun](https://bun.sh) >= 1.0** (required for the full TUI). Without bun, only the line-mode REPL runs.
 - **Node.js >= 18** (for non-TUI mode and package scripts)
-- **An API key** from at least one provider:
+- **An API key** from at least one provider, or a local/custom server:
 
 | Provider | Sign-up | Key type |
 |----------|---------|----------|
@@ -52,7 +52,7 @@ An AI-powered coding agent for the terminal with multi-provider support and a fu
 | NVIDIA | [build.nvidia.com](https://build.nvidia.com) | NIM API key (free tier available) |
 | Google | [aistudio.google.com](https://aistudio.google.com) | Gemini API key (free tier available) |
 | OpenRouter | [openrouter.ai](https://openrouter.ai) | OpenRouter API key |
-| Local | Install [Ollama](https://ollama.com) | No key needed (runs locally) |
+| Local / custom | Ollama, LM Studio, vLLM, Atomic Chat, … | No key needed by default (optional) |
 
 Install from npm (global — installs the `loom` command):
 ```bash
@@ -151,6 +151,59 @@ Images appear inline as `[ image 1 ]`, `[ image 2 ]` tokens and files as
 deletes the whole token. Text files up to 256 KB are inlined and larger/binary
 files are attached by path. `Esc` clears pending attachments.
 
+## Skills
+
+Loom uses model-driven skills, the same pattern as OpenCode: the prompt lists
+each enabled skill's ID, name, and description, and the model loads an exact
+skill only when it clearly applies to the current task.
+
+- Skills are discovered recursively under `~/.loom/skills`,
+  `~/.agents/skills`, and `.loom/skills`. A skill is a directory with a
+  `SKILL.md`; a root-level `.md` file in a skill source is also accepted.
+- The read-only `skill` tool loads one exact ID, adds the Markdown body without
+  frontmatter, and returns the skill's base directory plus up to ten supporting
+  file paths. Supporting files are read only when the skill says to.
+- No keyword matcher auto-loads skills. Toggle skills on/off from `/skills`, or
+  add IDs to `skillDisabled` in `config.json`.
+- Skills with `disable-model-invocation: true` stay available for explicit
+  loading but are hidden from the model's list.
+- Browse more skills at [skills.sh](https://skills.sh).
+
+## Custom OpenAI-compatible providers
+
+Use `/connect`, choose **`+ OpenAI-compatible...`**, then enter a display name,
+base URL, and the exact model ID your server reports. Loom saves it under
+`customProviders`, registers it immediately, and switches the live session to
+that model — no restart and no code changes.
+
+```
+Name:      Atomic Chat
+Base URL:  http://127.0.0.1:1337/v1
+Model ID:  AtomicChat/Qwen4-35B-A3B-Uncensored-AD-IQ2_XS
+```
+
+- A bare origin such as `http://127.0.0.1:1337` becomes
+  `http://127.0.0.1:1337/v1`; URLs with a path are kept as entered.
+- Custom providers are keyless by default. If your server requires a key, set
+  it with `/key` or `<ID>_API_KEY` (for example `ATOMIC_CHAT_API_KEY`).
+- Add more model IDs from `/models` → **Custom model ID**, and change the
+  endpoint with `/baseurl`. Model IDs are sent to the server verbatim.
+- A custom entry can override a models.dev provider with the same ID, but it
+  can never shadow a built-in provider. Custom endpoints are excluded from
+  automatic budget routing so a local server is never selected silently.
+
+Equivalent config:
+
+```json
+"customProviders": {
+  "atomic-chat": {
+    "name": "Atomic Chat",
+    "baseUrl": "http://127.0.0.1:1337/v1",
+    "models": ["AtomicChat/Qwen4-35B-A3B-Uncensored-AD-IQ2_XS"]
+  }
+}
+```
+
 ## Provider accounts (`loom auth`)
 
 `loom auth` stores credentials in an encrypted vault at `~/.loom/auth.json`
@@ -200,7 +253,7 @@ Zed (add to `~/.config/zed/settings.json`, then Command Palette → `agent: new 
 Full transport spec, JetBrains/Neovim configs, the protocol walkthrough, and a
 self-test client (`node scripts/acp-smoke.js`) live in **[docs/acp.md](docs/acp.md)**.
 
-## Slash Commands (46 total)
+## Slash Commands (49 total)
 
 Typing `/` shows a curated shortlist of the ten most-used commands; keep typing
 to search the full list (for example `/san` finds `/sandbox`).
@@ -211,16 +264,17 @@ to search the full list (for example `/san` finds `/sandbox`).
 | `/agents` | — | List agents |
 | `/review` | `[commit\|branch\|pr]` | Review changes with the reviewer subagent |
 | `/security` | `[path\|commit\|deps]` | Audit for vulnerabilities with the security subagent |
-| `/update` | - | Check npm for a newer version |
+| `/update` | - | Check for a newer version |
 | `/build` | — | Build mode — full tools |
 | `/plan` | — | Plan mode — read only |
 | `/chat` | — | Chat mode — no tools |
-| `/connect` | `[provider]` | Connect a provider |
+| `/connect` | `[provider]` | Connect a provider, including a custom OpenAI-compatible server |
 | `/key` | — | Edit API key |
 | `/baseurl` | `[provider] [url]` | Set provider base URL |
 | `/models` | — | Model picker |
 | `/providers` | — | List providers |
 | `/status` | — | Connection status |
+| `/doctor` | — | Runtime, config, credential and project diagnostics |
 | `/usage` | — | Token usage & billing |
 | `/budget` | `free\|cheap\|best\|auto` | Budget level |
 | `/new` | — | New session |
@@ -228,11 +282,13 @@ to search the full list (for example `/san` finds `/sandbox`).
 | `/restore` | — | Restore earlier state |
 | `/settings` | — | Settings — details, thinking, vim |
 | `/sessions` | — | Browse saved sessions (this project) |
+| `/fork` | — | Fork the current session |
+| `/attach` | `<path>` | Attach a file by path |
 | `/resume` | — | Resume the latest session in this project |
 | `/continue` | — | Alias for `/resume` |
 | `/theme` | — | Switch UI theme |
 | `/graph` | — | Memory graph |
-| `/skills` | `install\|remove` | Manage skills |
+| `/skills` | `install\|remove` | Browse/toggle skills (model loads via `skill`); see skills.sh |
 | `/mcp` | `add\|remove\|toggle` | Manage MCP servers |
 | `/connectors` | `add\|remove\|toggle` | Manage connectors — presets (supabase, railway, vercel, …) or one-liners; also `loom add connector` |
 | `/permissions` | `reset\|auto` | Permission rules |
@@ -484,9 +540,9 @@ LoomCode/
 `bun run eval:harness` runs deterministic, offline scenarios through the real
 agent loop and tools in throwaway workspaces. A scripted fake provider emits
 tool calls and final replies, so no API key or network access is required.
-Scenarios cover read/edit, `repo_map`, adaptive `tool_search`, drive-to-
-completion, plan-mode guards, explicit permission denies, tool-result dedupe,
-and background structured compaction.
+Scenarios cover read/edit, `repo_map`, model-loaded skills, adaptive
+`tool_search`, drive-to-completion, plan-mode guards, explicit permission
+denies, tool-result dedupe, and background structured compaction.
 
 ```bash
 bun run eval:harness
@@ -502,7 +558,9 @@ Config is stored at `~/.loom/config.json` (permissions: 0600). Includes:
 - `provider` — default LLM provider
 - `model` — per-provider model IDs (editable in source or via `/model`)
 - `apiKeys` — API keys from `/connect` or manual edit
-- `baseUrls` — custom provider endpoints
+- `baseUrls` — per-provider endpoint overrides
+- `customProviders` — user-defined OpenAI-compatible providers (name, base URL,
+  model IDs)
 - `maxTokens`, `temperature` — model settings
 - `requestTimeoutMs`, `toolTimeoutMs`, `subagentTimeoutMs` — hard production
   limits for model calls, tools, and delegated work (defaults: 10m, 3m, 15m)
@@ -522,7 +580,8 @@ Config is stored at `~/.loom/config.json` (permissions: 0600). Includes:
 API keys can also be set via environment variables: `.env` or `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `NVIDIA_API_KEY`, `GOOGLE_API_KEY`, `OPENROUTER_API_KEY` etc.
 
 `websearch` needs no key: it tries Brave (`BRAVE_API_KEY`) or Tavily
-(`TAVILY_API_KEY`) when configured, then open-source SearXNG, DuckDuckGo, and
+(`TAVILY_API_KEY`) when configured, then TinyFish's free keyless MCP search
+(optional `TINYFISH_API_KEY`), then open-source SearXNG, DuckDuckGo, and
 Wikipedia. Point `SEARXNG_URL` at a self-hosted instance (or set
 `SEARXNG_INSTANCES` to a comma-separated list) for keyless, private search.
 
@@ -577,7 +636,9 @@ Per-agent overrides live in the agent's own config
 
 ## Adding a New Provider
 
-Register in `src/providers/<name>.js` exporting `{ chat, stream, models }`:
+For any OpenAI-compatible HTTP server, use `/connect` → **`+ OpenAI-compatible...`**
+instead of adding code. To add a provider with a different API shape, register
+it in `src/providers/<name>.js` exporting `{ chat, stream, models }`:
 
 ```js
 async function chat(messages, options) {

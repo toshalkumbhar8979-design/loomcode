@@ -27,7 +27,7 @@ function tmpFile(name, content) {
 
 test("getToolDefinitions: build exposes all base tools", () => {
   const defs = tools.getToolDefinitions("build");
-  expect(defs.map((d) => d.name).sort()).toEqual(["ask", "bash", "browser", "edit", "glob", "grep", "lsp", "mcp", "read", "repo_map", "sandbox", "spawn_agents", "task", "tasks", "todoread", "todowrite", "tool_search", "webfetch", "websearch", "write"]);
+  expect(defs.map((d) => d.name).sort()).toEqual(["ask", "bash", "browser", "edit", "glob", "grep", "lsp", "mcp", "read", "repo_map", "sandbox", "skill", "spawn_agents", "task", "tasks", "todoread", "todowrite", "tool_search", "webfetch", "websearch", "write"]);
   for (const d of defs) {
     expect(d.description).toBeTruthy();
     expect(d.input_schema).toBeTruthy();
@@ -37,7 +37,7 @@ test("getToolDefinitions: build exposes all base tools", () => {
 
 test("getToolDefinitions: plan exposes read-only tools + task, chat none", () => {
   const plan = tools.getToolDefinitions("plan");
-  expect(plan.map((d) => d.name).sort()).toEqual(["glob", "grep", "read", "repo_map", "spawn_agents", "task", "todoread", "todowrite", "webfetch", "websearch"]);
+  expect(plan.map((d) => d.name).sort()).toEqual(["glob", "grep", "read", "repo_map", "skill", "spawn_agents", "task", "todoread", "todowrite", "webfetch", "websearch"]);
   expect(tools.getToolDefinitions("chat")).toEqual([]);
 });
 
@@ -111,6 +111,30 @@ test("read: returns numbered lines, honors offset/limit", async () => {
   expect(win.result).toBe("2: two\n3: three");
   const missing = await tools.executeTool("read", { filePath: path.join(tmpDir, "nope.txt") });
   expect(missing.error).toContain("File not found");
+});
+
+test("read: large files use a bounded window instead of readFile", async () => {
+  const p = path.join(tmpDir, "large-read.txt");
+  const lines = Array.from({ length: 3000 }, (_, i) => "line-" + (i + 1) + " " + "x".repeat(200));
+  fs.writeFileSync(p, lines.join("\n"), "utf8");
+  expect(fs.statSync(p).size).toBeGreaterThan(512 * 1024);
+  let wholeRead = false;
+  const original = fs.promises.readFile;
+  fs.promises.readFile = function (file, ...args) {
+    if (path.resolve(String(file)) === path.resolve(p)) wholeRead = true;
+    return original.call(this, file, ...args);
+  };
+  try {
+    const win = await tools.executeTool("read", { filePath: p, offset: 2999, limit: 2 });
+    expect(win.result).toBe("2999: " + lines[2998] + "\n3000: " + lines[2999]);
+    const capped = await tools.executeTool("read", { filePath: p });
+    expect(String(capped.result)).toContain("1: " + lines[0]);
+    expect(String(capped.result)).toContain("2000: " + lines[1999]);
+    expect(String(capped.result)).toContain("file truncated at 2000 lines");
+    expect(wholeRead).toBe(false);
+  } finally {
+    fs.promises.readFile = original;
+  }
 });
 
 test("write: creates parent dirs and writes content", async () => {
@@ -469,6 +493,49 @@ test("task: rejects unknown agents and primary agents", async () => {
   expect(empty.error).toContain("non-empty prompt");
 });
 
+test("skill tool: loads an exact ID, strips frontmatter, and lists supporting files", async () => {
+  const prevCfg = process.env.LOOM_CONFIG_DIR;
+  const prevAgents = process.env.LOOM_AGENTS_DIR;
+  const cfgDir = fs.mkdtempSync(path.join(os.tmpdir(), "loom-tools-skill-cfg-"));
+  const agentsDir = fs.mkdtempSync(path.join(os.tmpdir(), "loom-tools-skill-agents-"));
+  const skillDir = path.join(cfgDir, "skills", "demo-skill");
+  fs.mkdirSync(path.join(skillDir, "references"), { recursive: true });
+  fs.mkdirSync(path.join(skillDir, "scripts"), { recursive: true });
+  fs.writeFileSync(path.join(skillDir, "SKILL.md"), "---\nname: Demo Skill\ndescription: demo instructions\n---\n\n# Body\nFollow me.\n", "utf8");
+  fs.writeFileSync(path.join(skillDir, "references", "guide.md"), "guide\n", "utf8");
+  fs.writeFileSync(path.join(skillDir, "scripts", "run.js"), "run\n", "utf8");
+  process.env.LOOM_CONFIG_DIR = cfgDir;
+  process.env.LOOM_AGENTS_DIR = agentsDir;
+  try {
+    const sess = { config: { skillDisabled: [] }, _activeSkill: [] };
+    const res = await tools.executeTool("skill", { id: "demo-skill" }, "build", { parentSession: sess });
+    expect(res.error).toBeUndefined();
+    expect(String(res.result)).toContain("[Skill: demo-skill]");
+    expect(String(res.result)).toContain("Name: Demo Skill");
+    expect(String(res.result)).toContain("# Body");
+    expect(String(res.result)).not.toContain("description: demo instructions");
+    expect(String(res.result)).toContain("references/guide.md");
+    expect(String(res.result)).toContain("scripts/run.js");
+    expect(sess._activeSkill).toEqual(["demo-skill"]);
+
+    const plan = await tools.executeTool("skill", { id: "demo-skill" }, "plan", { parentSession: { config: { skillDisabled: [] } } });
+    expect(plan.error).toBeUndefined();
+
+    const unknown = await tools.executeTool("skill", { id: "nope" });
+    expect(unknown.error).toContain("Unknown skill");
+
+    const disabled = await tools.executeTool("skill", { id: "demo-skill" }, "build", { parentSession: { config: { skillDisabled: ["demo-skill"] } } });
+    expect(disabled.error).toContain("disabled");
+  } finally {
+    if (prevCfg === undefined) delete process.env.LOOM_CONFIG_DIR;
+    else process.env.LOOM_CONFIG_DIR = prevCfg;
+    if (prevAgents === undefined) delete process.env.LOOM_AGENTS_DIR;
+    else process.env.LOOM_AGENTS_DIR = prevAgents;
+    try { fs.rmSync(cfgDir, { recursive: true, force: true }); } catch {}
+    try { fs.rmSync(agentsDir, { recursive: true, force: true }); } catch {}
+  }
+});
+
 test("unknown tool returns an error", async () => {
   const res = await tools.executeTool("nonexistent", {});
   expect(res.error).toContain("Unknown tool");
@@ -552,6 +619,20 @@ test("bash: timeoutMs kills a hung command and reports the timeout", async () =>
   expect(String(res.result)).toContain("timed out");
 }, 15000);
 
+test("bash: huge output keeps the real tail within the result cap", async () => {
+  const script = tmpFile("emit-big.js", "process.stdout.write('x'.repeat(11 * 1024 * 1024) + 'END_MARKER');");
+  const res = await tools.executeTool("bash", {
+    command: process.platform === "win32"
+      ? `& "${process.execPath}" "${script}"`
+      : `"${process.execPath}" "${script}"`,
+    timeoutMs: 60000,
+  });
+  const out = String(res.result);
+  expect(out.length).toBeLessThanOrEqual(100 * 1000 + 200);
+  expect(out).toContain("END_MARKER");
+  expect(out).toContain("stdout truncated");
+}, 60000);
+
 test("bash: ctx.signal abort kills the running command", async () => {
   const ac = new AbortController();
   setTimeout(() => ac.abort(), 400);
@@ -607,15 +688,117 @@ test("todoread: returns the parent session todo list", async () => {
   expect(String(empty.result)).toContain("no todos");
 });
 
-test("websearch: uses the open-source SearXNG JSON fallback when configured", async () => {
-  const saved = { brave: process.env.BRAVE_API_KEY, tavily: process.env.TAVILY_API_KEY, searx: process.env.SEARXNG_URL, list: process.env.SEARXNG_INSTANCES };
+test("websearch: uses TinyFish keyless MCP search before SearXNG", async () => {
+  const saved = { brave: process.env.BRAVE_API_KEY, tavily: process.env.TAVILY_API_KEY, tiny: process.env.TINYFISH_API_KEY, tinyUrl: process.env.TINYFISH_URL, searx: process.env.SEARXNG_URL, list: process.env.SEARXNG_INSTANCES };
   delete process.env.BRAVE_API_KEY;
   delete process.env.TAVILY_API_KEY;
+  delete process.env.TINYFISH_API_KEY;
+  delete process.env.SEARXNG_INSTANCES;
+  const calls = [];
+  const server = Bun.serve({
+    port: 0,
+    async fetch(req) {
+      const body = await req.json();
+      calls.push({ method: body.method, keyless: req.headers.get("x-tinyfish-access-mode"), apiKey: req.headers.get("x-api-key"), body });
+      const payload = JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        result: {
+          content: [{
+            type: "text",
+            text: JSON.stringify({ results: [
+              { title: "Tiny <b>A</b>", url: "tiny.example/a", snippet: "First <i>snippet</i>" },
+              { title: "Tiny B", url: "https://tiny.example/b", snippet: "Second snippet" },
+              { title: "Ignored", url: "https://tiny.example/c", snippet: "beyond count" },
+            ] }),
+          }],
+        },
+      });
+      return new Response("event: message\ndata: " + payload + "\n\n", { headers: { "Content-Type": "text/event-stream" } });
+    },
+  });
+  process.env.TINYFISH_URL = server.url.origin + "/mcp";
+  process.env.SEARXNG_URL = "http://127.0.0.1:1";
+  try {
+    const res = await tools.executeTool("websearch", { query: "loom tiny", count: 2 });
+    expect(String(res.result)).toContain("1. Tiny A");
+    expect(String(res.result)).toContain("https://tiny.example/a");
+    expect(String(res.result)).toContain("First snippet");
+    expect(String(res.result)).not.toContain("Ignored");
+    expect(calls).toHaveLength(1);
+    expect(calls[0].method).toBe("tools/call");
+    expect(calls[0].keyless).toBe("keyless");
+    expect(calls[0].apiKey).toBeNull();
+    expect(calls[0].body.params.name).toBe("search");
+    expect(calls[0].body.params.arguments.query).toBe("loom tiny");
+  } finally {
+    await server.stop(true);
+    if (saved.brave == null) delete process.env.BRAVE_API_KEY; else process.env.BRAVE_API_KEY = saved.brave;
+    if (saved.tavily == null) delete process.env.TAVILY_API_KEY; else process.env.TAVILY_API_KEY = saved.tavily;
+    if (saved.tiny == null) delete process.env.TINYFISH_API_KEY; else process.env.TINYFISH_API_KEY = saved.tiny;
+    if (saved.tinyUrl == null) delete process.env.TINYFISH_URL; else process.env.TINYFISH_URL = saved.tinyUrl;
+    if (saved.searx == null) delete process.env.SEARXNG_URL; else process.env.SEARXNG_URL = saved.searx;
+    if (saved.list == null) delete process.env.SEARXNG_INSTANCES; else process.env.SEARXNG_INSTANCES = saved.list;
+  }
+});
+
+test("websearch: TinyFish keyed mode initializes an MCP session", async () => {
+  const saved = { brave: process.env.BRAVE_API_KEY, tavily: process.env.TAVILY_API_KEY, tiny: process.env.TINYFISH_API_KEY, tinyUrl: process.env.TINYFISH_URL };
+  delete process.env.BRAVE_API_KEY;
+  delete process.env.TAVILY_API_KEY;
+  const calls = [];
+  const server = Bun.serve({
+    port: 0,
+    async fetch(req) {
+      const body = await req.json();
+      calls.push({ method: body.method, apiKey: req.headers.get("x-api-key"), session: req.headers.get("mcp-session-id") });
+      if (body.method === "initialize") {
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { protocolVersion: "2025-06-18", capabilities: {}, serverInfo: { name: "tinyfish", version: "1" } } }), {
+          headers: { "Content-Type": "application/json", "Mcp-Session-Id": "sess-1" },
+        });
+      }
+      if (body.method === "notifications/initialized") return new Response(null, { status: 202 });
+      return Response.json({
+        jsonrpc: "2.0",
+        id: 1,
+        result: { content: [{ type: "text", text: JSON.stringify({ results: [
+          { title: "Keyed Result", url: "https://example.com/keyed", snippet: "Keyed snippet" },
+        ] }) }] },
+      });
+    },
+  });
+  process.env.TINYFISH_API_KEY = "tiny-test-key";
+  process.env.TINYFISH_URL = server.url.origin + "/mcp";
+  try {
+    const res = await tools.executeTool("websearch", { query: "keyed tiny", count: 1 });
+    expect(String(res.result)).toContain("1. Keyed Result");
+    expect(String(res.result)).toContain("https://example.com/keyed");
+    expect(String(res.result)).toContain("Keyed snippet");
+    expect(calls.map((c) => c.method)).toEqual(["initialize", "notifications/initialized", "tools/call"]);
+    expect(calls[0].apiKey).toBe("tiny-test-key");
+    expect(calls[0].session).toBeNull();
+    expect(calls[1].session).toBe("sess-1");
+    expect(calls[2].session).toBe("sess-1");
+  } finally {
+    await server.stop(true);
+    if (saved.brave == null) delete process.env.BRAVE_API_KEY; else process.env.BRAVE_API_KEY = saved.brave;
+    if (saved.tavily == null) delete process.env.TAVILY_API_KEY; else process.env.TAVILY_API_KEY = saved.tavily;
+    if (saved.tiny == null) delete process.env.TINYFISH_API_KEY; else process.env.TINYFISH_API_KEY = saved.tiny;
+    if (saved.tinyUrl == null) delete process.env.TINYFISH_URL; else process.env.TINYFISH_URL = saved.tinyUrl;
+  }
+});
+
+test("websearch: uses the open-source SearXNG JSON fallback when configured", async () => {
+  const saved = { brave: process.env.BRAVE_API_KEY, tavily: process.env.TAVILY_API_KEY, tiny: process.env.TINYFISH_API_KEY, tinyUrl: process.env.TINYFISH_URL, searx: process.env.SEARXNG_URL, list: process.env.SEARXNG_INSTANCES };
+  delete process.env.BRAVE_API_KEY;
+  delete process.env.TAVILY_API_KEY;
+  delete process.env.TINYFISH_API_KEY;
   delete process.env.SEARXNG_INSTANCES;
   let requested = "";
   const server = Bun.serve({
     port: 0,
     fetch(req) {
+      if (new URL(req.url).pathname === "/mcp") return new Response("unavailable", { status: 503 });
       requested = req.url;
       return Response.json({ results: [
         { title: "Result <b>A</b>", url: "https://example.com/a", content: "First <i>snippet</i>" },
@@ -624,6 +807,7 @@ test("websearch: uses the open-source SearXNG JSON fallback when configured", as
       ] });
     },
   });
+  process.env.TINYFISH_URL = server.url.origin + "/mcp";
   process.env.SEARXNG_URL = server.url.origin;
   try {
     const res = await tools.executeTool("websearch", { query: "loom search", count: 2 });
@@ -639,6 +823,8 @@ test("websearch: uses the open-source SearXNG JSON fallback when configured", as
     await server.stop(true);
     if (saved.brave == null) delete process.env.BRAVE_API_KEY; else process.env.BRAVE_API_KEY = saved.brave;
     if (saved.tavily == null) delete process.env.TAVILY_API_KEY; else process.env.TAVILY_API_KEY = saved.tavily;
+    if (saved.tiny == null) delete process.env.TINYFISH_API_KEY; else process.env.TINYFISH_API_KEY = saved.tiny;
+    if (saved.tinyUrl == null) delete process.env.TINYFISH_URL; else process.env.TINYFISH_URL = saved.tinyUrl;
     if (saved.searx == null) delete process.env.SEARXNG_URL; else process.env.SEARXNG_URL = saved.searx;
     if (saved.list == null) delete process.env.SEARXNG_INSTANCES; else process.env.SEARXNG_INSTANCES = saved.list;
   }

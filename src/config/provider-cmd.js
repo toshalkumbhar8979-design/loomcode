@@ -1,11 +1,9 @@
 const { loadConfig, saveConfig, hasApiKey } = require('./settings');
-const { loadRegistry } = require('../providers/registry');
 const store = require('../auth/store');
 
 function connect(provider, apiKey) {
-  const valid = ['anthropic', 'openai', 'nvidia', 'google', 'local'];
-  const reg = loadRegistry() || {};
-  if (!valid.includes(provider) && !reg[provider]) {
+  const { PROVIDERS } = require('../providers');
+  if (!PROVIDERS[provider]) {
     throw new Error(`Unknown provider: ${provider}. Run /providers to list every supported provider.`);
   }
   const config = loadConfig();

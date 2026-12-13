@@ -73,11 +73,18 @@ function resolveDir(dir) {
 // OpenCode-style project scope: use the git worktree root when available,
 // otherwise the launch directory. Sessions saved from a subdirectory still
 // belong to the same project.
+/** @type {{cwd: string, root: string}|null} */
+let projectRootCache = null;
+
 function projectRoot() {
   const start = resolveDir(process.cwd());
+  if (projectRootCache && projectRootCache.cwd === start) return projectRootCache.root;
   let cur = start;
   for (;;) {
-    if (fs.existsSync(path.join(cur, '.git'))) return cur;
+    if (fs.existsSync(path.join(cur, '.git'))) {
+      projectRootCache = { cwd: start, root: cur };
+      return cur;
+    }
     const parent = path.dirname(cur);
     if (parent === cur) return start;
     cur = parent;

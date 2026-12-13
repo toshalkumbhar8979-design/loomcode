@@ -6,6 +6,7 @@ const OpenRouterProvider = require('./openrouter');
 const TokenRouterProvider = require('./tokenrouter');
 const LocalProvider = require('./local');
 const { createOpenAICompatProvider } = require('./openai-compat');
+const { createCustomProvider, normalizeCustomProviders } = require('./custom');
 const { loadRegistry, fetchRegistry, isRegistryFresh, envNamesFor, SDK_BASE_URLS } = require('./registry');
 const { loadConfig, getApiKey } = require('../config/settings');
 const { ensureFreshAuth, credentialFor, headersFor } = require('../auth');
@@ -23,6 +24,7 @@ const PROVIDERS = {
 // Providers shipped in code (always available, always listed in /models even
 // without a key). Everything else comes from the models.dev registry.
 const BUILTIN_PROVIDERS = Object.keys(PROVIDERS);
+const CUSTOM_PROVIDER_IDS = new Set();
 const PROVIDER_ORDER = ['anthropic', 'openai', 'nvidia', 'google', 'openrouter', 'tokenrouter', 'local'];
 const PROVIDER_LABELS = {
   anthropic: 'Anthropic (Claude)',
@@ -86,6 +88,20 @@ function makeDynamicProvider(rp) {
   return provider;
 }
 
+function sortProviderOrder() {
+  PROVIDER_ORDER.sort((a, b) => {
+    const ai = BUILTIN_PROVIDERS.indexOf(a);
+    const bi = BUILTIN_PROVIDERS.indexOf(b);
+    if (ai >= 0 && bi >= 0) return ai - bi;
+    if (ai >= 0) return -1;
+    if (bi >= 0) return 1;
+    const ac = CUSTOM_PROVIDER_IDS.has(a);
+    const bc = CUSTOM_PROVIDER_IDS.has(b);
+    if (ac !== bc) return ac ? -1 : 1;
+    return String(a).localeCompare(String(b));
+  });
+}
+
 /**
  * Merge the cached registry into PROVIDERS/PROVIDER_ORDER/PROVIDER_LABELS
  * (in place, so existing imports keep working). Returns the number of
@@ -104,15 +120,55 @@ function mergeRegistry() {
     PROVIDER_ORDER.push(id);
     added++;
   }
-  PROVIDER_ORDER.sort((a, b) => {
-    const ai = BUILTIN_PROVIDERS.indexOf(a);
-    const bi = BUILTIN_PROVIDERS.indexOf(b);
-    if (ai >= 0 && bi >= 0) return ai - bi;
-    if (ai >= 0) return -1;
-    if (bi >= 0) return 1;
-    return String(a).localeCompare(String(b));
-  });
+  sortProviderOrder();
   return added;
+}
+
+/**
+ * Merge user-defined OpenAI-compatible providers from config.
+ * @returns {number}
+ */
+function mergeCustomProviders() {
+  const defs = normalizeCustomProviders(loadConfig().customProviders || {});
+  for (const id of [...CUSTOM_PROVIDER_IDS]) {
+    if (defs[id]) continue;
+    CUSTOM_PROVIDER_IDS.delete(id);
+    const registry = loadRegistry();
+    const original = registry && registry[id];
+    if (original && original.models.length) {
+      PROVIDERS[id] = makeDynamicProvider(original);
+      PROVIDER_LABELS[id] = original.name;
+    } else {
+      delete PROVIDERS[id];
+      delete PROVIDER_LABELS[id];
+      const index = PROVIDER_ORDER.indexOf(id);
+      if (index >= 0) PROVIDER_ORDER.splice(index, 1);
+    }
+  }
+  let added = 0;
+  for (const [id, def] of Object.entries(defs)) {
+    if (!CUSTOM_PROVIDER_IDS.has(id) && BUILTIN_PROVIDERS.includes(id)) continue;
+    const exists = CUSTOM_PROVIDER_IDS.has(id);
+    const provider = createCustomProvider(id, def);
+    if (exists) Object.assign(PROVIDERS[id], provider);
+    else {
+      PROVIDERS[id] = provider;
+      added++;
+    }
+    PROVIDER_LABELS[id] = def.name;
+    CUSTOM_PROVIDER_IDS.add(id);
+    if (!PROVIDER_ORDER.includes(id)) PROVIDER_ORDER.push(id);
+  }
+  sortProviderOrder();
+  return added;
+}
+
+/**
+ * @param {string} id
+ * @returns {boolean}
+ */
+function isCustomProvider(id) {
+  return CUSTOM_PROVIDER_IDS.has(id);
 }
 
 let registryPromise = null;
@@ -140,6 +196,7 @@ function ensureRegistry(force = false, timeoutMs = 30000) {
 // Merge whatever cache exists at boot (first run has none — ensureRegistry()
 // fetches it the first time the provider picker opens).
 mergeRegistry();
+mergeCustomProviders();
 
 class ProviderRouter {
   constructor() {
@@ -195,5 +252,5 @@ function getModelMeta(providerName, modelId) {
 
 module.exports = {
   ProviderRouter, PROVIDERS, PROVIDER_ORDER, PROVIDER_LABELS, BUILTIN_PROVIDERS,
-  getModelMeta, ensureRegistry, mergeRegistry, envNamesFor,
+  getModelMeta, ensureRegistry, mergeRegistry, mergeCustomProviders, isCustomProvider, envNamesFor,
 };

@@ -1,6 +1,7 @@
 // Markdown — parse once, render as OpenTUI text. Block-level lines,
 // inline emphasis, fenced code with lightweight syntax tinting. Links keep
 // their URL visible (terminals have no hover).
+import { For } from "solid-js";
 import { palette } from "./design.ts";
 
 const ui = palette();
@@ -134,6 +135,39 @@ function tableAlign(line: string): TableAlign[] | null {
 const MD_CACHE = new Map<string, MdLine[]>();
 const MD_CACHE_MAX = 40;
 
+// Streaming appends reparse the full message, but every complete line before
+// the append is unchanged. Reuse those block objects by position so the For
+// renderer can keep their terminal rows instead of rebuilding the whole chat
+// bubble on every token flush.
+const LINE_CACHE = new Map<string, MdLine>();
+const LINE_CACHE_MAX = 2400;
+const LINE_CACHE_MAX_CHARS = 200 * 1024;
+const LINE_CACHE_MAX_KEY = 4096;
+let lineCacheChars = 0;
+
+function cachedLine(key: string, make: () => MdLine): MdLine {
+  // Long fenced blocks grow on every streaming flush; caching each intermediate
+  // full text would retain far more memory than it saves. Their rows are still
+  // reused by highlightCode's own per-line cache.
+  if (key.length > LINE_CACHE_MAX_KEY) return make();
+  const hit = LINE_CACHE.get(key);
+  if (hit) return hit;
+  const line = make();
+  if (LINE_CACHE.size >= LINE_CACHE_MAX) {
+    const oldest = LINE_CACHE.keys().next().value as string;
+    LINE_CACHE.delete(oldest);
+    lineCacheChars -= oldest.length;
+  }
+  LINE_CACHE.set(key, line);
+  lineCacheChars += key.length;
+  while (lineCacheChars > LINE_CACHE_MAX_CHARS && LINE_CACHE.size > 0) {
+    const oldest = LINE_CACHE.keys().next().value as string;
+    LINE_CACHE.delete(oldest);
+    lineCacheChars -= oldest.length;
+  }
+  return line;
+}
+
 export function parseMarkdown(md: string): MdLine[] {
   const source = String(md);
   const cached = MD_CACHE.get(source);
@@ -142,24 +176,30 @@ export function parseMarkdown(md: string): MdLine[] {
   const lines = source.split("\n");
   let fence = false;
   let fenceLang = "";
+  let fenceStart = 0;
   let codeBuf: string[] = [];
   for (let i = 0; i < lines.length; i++) {
     const raw = lines[i];
     const fenceM = raw.match(/^\s*```\s*([a-zA-Z0-9+-]*)?\s*$/);
     if (fenceM) {
       if (fence) {
-        out.push({ kind: "code", code: codeBuf.join("\n"), lang: fenceLang });
+        const code = codeBuf.join("\n");
+        out.push(cachedLine("c:" + fenceStart + ":" + fenceLang + ":" + code, () => ({ kind: "code", code, lang: fenceLang })));
         codeBuf = [];
         fenceLang = "";
         fence = false;
       } else {
         fence = true;
+        fenceStart = i;
         fenceLang = (fenceM[1] || "").toLowerCase();
       }
       continue;
     }
     if (fence) { codeBuf.push(raw); continue; }
-    if (/^\s*$/.test(raw)) { out.push({ kind: "text", spans: [] }); continue; }
+    if (/^\s*$/.test(raw)) {
+      out.push(cachedLine("b:" + i, () => ({ kind: "text", spans: [] })));
+      continue;
+    }
 
     // Pipe table: header row immediately followed by a |---|---| divider.
     if (raw.includes("|") && i + 1 < lines.length) {
@@ -177,28 +217,39 @@ export function parseMarkdown(md: string): MdLine[] {
           j++;
         }
         while (aligns.length < headers.length) aligns.push("left");
-        out.push({ kind: "table", headers, aligns: aligns.slice(0, headers.length), rows });
+        const shownAligns = aligns.slice(0, headers.length);
+        const tableSource = lines.slice(i, j).join("\n");
+        out.push(cachedLine("t:" + i + ":" + tableSource, () => ({ kind: "table", headers, aligns: shownAligns, rows })));
         i = j - 1;
         continue;
       }
     }
 
-    if (/^\s*(-{3,}|_{3,}|\*{3,})\s*$/.test(raw)) { out.push({ kind: "rule" }); continue; }
+    if (/^\s*(-{3,}|_{3,}|\*{3,})\s*$/.test(raw)) {
+      out.push(cachedLine("r:" + i + ":" + raw, () => ({ kind: "rule" })));
+      continue;
+    }
     const hm = raw.match(/^(#{1,3})\s+(.*)$/);
     if (hm) {
-      out.push({ kind: "heading", level: Math.min(3, hm[1].length) as 1 | 2 | 3, spans: parseInline(hm[2]) });
+      out.push(cachedLine("h:" + i + ":" + raw, () => ({ kind: "heading", level: Math.min(3, hm[1].length) as 1 | 2 | 3, spans: parseInline(hm[2]) })));
       continue;
     }
     const qm = raw.match(/^\s*>\s?(.*)$/);
-    if (qm) { out.push({ kind: "quote", spans: parseInline(qm[1]) }); continue; }
-    const bm = raw.match(/^(\s*)([-*+]|\d+\.)\s+(.*)$/);
-    if (bm) {
-      out.push({ kind: "bullet", indent: Math.min(12, bm[1].length), spans: parseInline(bm[3]) });
+    if (qm) {
+      out.push(cachedLine("q:" + i + ":" + raw, () => ({ kind: "quote", spans: parseInline(qm[1]) })));
       continue;
     }
-    out.push({ kind: "text", spans: parseInline(raw) });
+    const bm = raw.match(/^(\s*)([-*+]|\d+\.)\s+(.*)$/);
+    if (bm) {
+      out.push(cachedLine("u:" + i + ":" + raw, () => ({ kind: "bullet", indent: Math.min(12, bm[1].length), spans: parseInline(bm[3]) })));
+      continue;
+    }
+    out.push(cachedLine("p:" + i + ":" + raw, () => ({ kind: "text", spans: parseInline(raw) })));
   }
-  if (fence && codeBuf.length) out.push({ kind: "code", code: codeBuf.join("\n"), lang: fenceLang });
+  if (fence && codeBuf.length) {
+    const code = codeBuf.join("\n");
+    out.push(cachedLine("c:" + fenceStart + ":" + fenceLang + ":" + code, () => ({ kind: "code", code, lang: fenceLang })));
+  }
   if (MD_CACHE.size >= MD_CACHE_MAX) MD_CACHE.delete(MD_CACHE.keys().next().value as string);
   MD_CACHE.set(source, out);
   return out;
@@ -271,9 +322,10 @@ function highlightLine(line: string, re: RegExp): CodeTok[] {
 const LINE_CODE_CACHE = new Map<string, CodeTok[]>();
 const LINE_CODE_CACHE_MAX = 1200;
 
-function highlightLineCached(line: string, lang: string): CodeTok[] {
+function highlightLineCached(line: string, lang: string, index: number): CodeTok[] {
   const fam = langFamily(lang);
-  const key = (fam || "all") + "\u0000" + line;
+  const key = (fam || "all") + "\u0000" + index + "\u0000" + line;
+  if (line.length > LINE_CACHE_MAX_KEY) return highlightLine(line, highlightConfig(fam).re);
   const cached = LINE_CODE_CACHE.get(key);
   if (cached) return cached;
   const tokens = highlightLine(line, highlightConfig(fam).re);
@@ -284,15 +336,18 @@ function highlightLineCached(line: string, lang: string): CodeTok[] {
 
 const CODE_CACHE = new Map<string, CodeTok[][]>();
 const CODE_CACHE_MAX = 40;
+const CODE_CACHE_MAX_CHARS = 512 * 1024;
 
 export function highlightCode(code: string, lang: string): CodeTok[][] {
   const source = String(code);
   const key = (lang || "") + "\u0000" + source;
   const cached = CODE_CACHE.get(key);
   if (cached) return cached;
-  const lines = source.split("\n").map(l => highlightLineCached(l, lang));
-  if (CODE_CACHE.size >= CODE_CACHE_MAX) CODE_CACHE.delete(CODE_CACHE.keys().next().value as string);
-  CODE_CACHE.set(key, lines);
+  const lines = source.split("\n").map((l, i) => highlightLineCached(l, lang, i));
+  if (source.length <= CODE_CACHE_MAX_CHARS) {
+    if (CODE_CACHE.size >= CODE_CACHE_MAX) CODE_CACHE.delete(CODE_CACHE.keys().next().value as string);
+    CODE_CACHE.set(key, lines);
+  }
   return lines;
 }
 
@@ -416,10 +471,9 @@ function TableBlock(props: { ln: any }) {
 }
 
 export function Md(props: { md: string }) {
-  const lines = parseMarkdown(props.md);
   return (
     <box flexDirection="column">
-      {lines.map((ln: any) => {
+      <For each={parseMarkdown(props.md)}>{(ln: any) => {
         switch (ln.kind) {
           case "heading": {
             const color = ln.level === 1 ? ui.primary : ln.level === 2 ? ui.fg : ui.fgDim;
@@ -443,14 +497,14 @@ export function Md(props: { md: string }) {
             return (
               <box marginTop={1} marginBottom={1} flexDirection="column">
                 <text fg={ui.fgMuted}>{"┌─ " + (ln.lang || "code")}</text>
-                {rows.map((toks: any) => (
+                <For each={rows}>{(toks: any) => (
                   <text>
                     <span style={{ fg: ui.border }}>{"│ "}</span>
                     {toks.map((t: any) => (
                       <span style={{ fg: CODE_COLORS[t.style]() }}>{t.text}</span>
                     ))}
                   </text>
-                ))}
+                )}</For>
                 <text fg={ui.fgMuted}>{"└─"}</text>
               </box>
             );
@@ -458,7 +512,7 @@ export function Md(props: { md: string }) {
           default:
             return <text>{renderSpans(ln.spans)}</text>;
         }
-      })}
+      }}</For>
     </box>
   );
 }

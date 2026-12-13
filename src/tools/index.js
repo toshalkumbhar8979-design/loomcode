@@ -8,6 +8,7 @@ const { loadConfig } = require('../config/settings');
 const { withDeadline } = require('../core/deadline');
 const { buildRepoMap } = require('../core/repo-map');
 const { isPrivateAddress, urlIsPublic } = require('../core/net-guard');
+const { emit } = require('../core/events');
 
 const defaultCwd = process.cwd();
 
@@ -650,7 +651,7 @@ const MODES = ['build', 'plan', 'chat'];
 // Tools that never mutate the filesystem/state — safe to expose in plan mode.
 // task delegates to a read-only-or-not subagent, so from the CALLER's side it
 // is safe in plan mode (the subagent's own tool list gates what it may do).
-const READ_ONLY_TOOLS = ['read', 'glob', 'grep', 'repo_map', 'webfetch', 'websearch', 'todowrite', 'todoread', 'task', 'spawn_agents'];
+const READ_ONLY_TOOLS = ['read', 'glob', 'grep', 'repo_map', 'webfetch', 'websearch', 'todowrite', 'todoread', 'task', 'spawn_agents', 'skill'];
 
 // Optional path sandbox: when config.sandbox.paths is set, filesystem tools
 // only operate inside those roots (defense in depth on top of permissions).
@@ -693,6 +694,211 @@ function formatWorktreeResult(wt, patchCap) {
   return lines.join('\n');
 }
 
+const BASH_HEAD_CHARS = 60 * 1024;
+const BASH_TAIL_CHARS = 40 * 1024;
+
+function boundedOutput() {
+  let head = '';
+  let tail = '';
+  let total = 0;
+  return {
+    push(text) {
+      let s = String(text);
+      total += s.length;
+      if (head.length < BASH_HEAD_CHARS) {
+        const take = Math.min(s.length, BASH_HEAD_CHARS - head.length);
+        head += s.slice(0, take);
+        s = s.slice(take);
+      }
+      if (!s) return;
+      tail += s;
+      if (tail.length > BASH_TAIL_CHARS) tail = tail.slice(-BASH_TAIL_CHARS);
+    },
+    get truncated() {
+      return total > head.length + tail.length;
+    },
+    get total() {
+      return total;
+    },
+    text() {
+      if (!this.truncated) return head + tail;
+      return head + `\n[... ${total - head.length - tail.length} chars omitted ...]\n` + tail;
+    },
+  };
+}
+
+const READ_MAX_FILE_BYTES = 512 * 1024;
+const READ_WINDOW_LINES = 2000;
+const READ_WINDOW_BYTES = 4 * 1024 * 1024;
+const READ_CHUNK_BYTES = 64 * 1024;
+
+async function readFileWindow(filePath, startLine, maxLines) {
+  const lines = [];
+  const decoder = new TextDecoder('utf-8');
+  let lineNo = 1;
+  let carry = '';
+  let sawNewline = false;
+  let eof = false;
+  let bytesRead = 0;
+  const fh = await fs.open(filePath, 'r');
+  try {
+    const buf = Buffer.allocUnsafe(READ_CHUNK_BYTES);
+    while (!eof && lines.length < maxLines && bytesRead < READ_WINDOW_BYTES) {
+      const want = Math.min(buf.length, READ_WINDOW_BYTES - bytesRead);
+      const res = await fh.read(buf, 0, want, bytesRead);
+      if (!res.bytesRead) { eof = true; break; }
+      bytesRead += res.bytesRead;
+      const text = carry + decoder.decode(buf.subarray(0, res.bytesRead), { stream: true });
+      const parts = text.split('\n');
+      carry = parts.pop() ?? '';
+      for (const line of parts) {
+        sawNewline = true;
+        if (lineNo >= startLine) {
+          lines.push(lineNo + ': ' + line);
+          if (lines.length >= maxLines) break;
+        }
+        lineNo++;
+      }
+    }
+    if (eof) {
+      carry += decoder.decode();
+      if ((carry || sawNewline || bytesRead === 0) && lineNo >= startLine && lines.length < maxLines) {
+        lines.push(lineNo + ': ' + carry);
+      }
+    }
+  } finally {
+    await fh.close();
+  }
+  return { lines, truncated: !eof };
+}
+
+/**
+ * @param {unknown} value
+ * @returns {string}
+ */
+function decodeSearchText(value) {
+  return String(value || '').replace(/<[^>]+>/g, '').replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#x27;|&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').trim();
+}
+
+/**
+ * @param {string} body
+ * @returns {{ result?: any, error?: Error } | undefined}
+ */
+function parseMcpMessage(body) {
+  /**
+   * @param {string} payload
+   * @returns {{ result?: any, error?: Error } | undefined}
+   */
+  const parse = (payload) => {
+    const text = payload.trim();
+    if (!text.startsWith('{')) return undefined;
+    try {
+      const msg = JSON.parse(text);
+      if (!msg || typeof msg !== 'object' || Array.isArray(msg) || !('id' in msg) || 'method' in msg) return undefined;
+      if (msg.error && typeof msg.error === 'object') {
+        return { error: new Error(typeof msg.error.message === 'string' ? msg.error.message : 'MCP request failed') };
+      }
+      if (!('result' in msg)) return undefined;
+      return { result: msg.result };
+    } catch {
+      return undefined;
+    }
+  };
+  const direct = parse(String(body || ''));
+  if (direct) return direct;
+  for (const line of String(body || '').split(/\r?\n/)) {
+    const match = line.match(/^data:\s*(.*)$/);
+    if (!match) continue;
+    const parsed = parse(match[1]);
+    if (parsed) return parsed;
+  }
+  return undefined;
+}
+
+/**
+ * @param {string} query
+ * @param {number} limit
+ * @returns {Promise<string|null>}
+ */
+async function tinyFishSearch(query, limit) {
+  const endpoint = String(process.env.TINYFISH_URL || 'https://agent.tinyfish.ai/mcp').trim();
+  const apiKey = String(process.env.TINYFISH_API_KEY || '').trim();
+  /** @type {Record<string, string>} */
+  const headers = {
+    'Content-Type': 'application/json',
+    Accept: 'application/json, text/event-stream',
+    'User-Agent': 'LoomCode/1.8 (+https://github.com/toshalkumbhar8979-design/loomcode)',
+  };
+  if (apiKey) headers['X-API-Key'] = apiKey;
+  else headers['X-TinyFish-Access-Mode'] = 'keyless';
+
+  let session = '';
+  if (apiKey) {
+    const init = await fetch(endpoint, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-06-18',
+          capabilities: {},
+          clientInfo: { name: 'loomcode', version: '1.8' },
+        },
+      }),
+      signal: AbortSignal.timeout(15000),
+    });
+    session = init.headers.get('mcp-session-id') || '';
+    await init.text();
+    if (!init.ok || !session) return null;
+    const initialized = await fetch(endpoint, {
+      method: 'POST',
+      headers: { ...headers, 'Mcp-Session-Id': session },
+      body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
+      signal: AbortSignal.timeout(15000),
+    });
+    await initialized.text();
+    if (!initialized.ok) return null;
+  }
+
+  const resp = await fetch(endpoint, {
+    method: 'POST',
+    headers: session ? { ...headers, 'Mcp-Session-Id': session } : headers,
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'search', arguments: { query } },
+    }),
+    signal: AbortSignal.timeout(20000),
+  });
+  if (!resp.ok) return null;
+  const body = (await resp.text()).slice(0, 256 * 1024);
+  const message = parseMcpMessage(body);
+  if (!message || message.error || !message.result || typeof message.result !== 'object') return null;
+  if (message.result.isError) return null;
+  const content = Array.isArray(message.result.content)
+    ? message.result.content.find((item) => item && typeof item.text === 'string' && item.text.trim())
+    : null;
+  if (!content) return null;
+  let data;
+  try {
+    data = JSON.parse(content.text);
+  } catch {
+    return null;
+  }
+  const results = data && Array.isArray(data.results) ? data.results : [];
+  const rows = results.slice(0, limit).map((item, i) => {
+    const title = decodeSearchText(item && item.title) || '(untitled)';
+    let url = String(item && item.url || '').trim();
+    if (url && !/^[a-z][a-z0-9+.-]*:\/\//i.test(url)) url = 'https://' + url.replace(/^\/+/, '');
+    const snippet = decodeSearchText(item && (item.snippet || item.content));
+    return `${i + 1}. ${title}\n   ${url}${snippet ? '\n   ' + snippet.slice(0, 220) : ''}`;
+  });
+  return rows.length ? rows.join('\n') : null;
+}
+
 const TOOLS = {
   read: {
     name: 'read',
@@ -726,17 +932,23 @@ const TOOLS = {
       const cacheKey = 'read:' + JSON.stringify([filePath, stat.mtimeMs, stat.size, params.offset || 0, params.limit || 0]);
       const cached = toolCacheGet(cacheKey);
       if (cached !== undefined) return cached;
-      // Size cap: huge files are read up to 2000 lines (or the requested
-      // window) instead of slurping megabytes into the context.
-      const MAX_FILE_BYTES = 512 * 1024;
-      const content = stat.size > MAX_FILE_BYTES && !params.offset && !params.limit
-        ? (await fs.readFile(filePath, 'utf8')).split('\n').slice(0, 2000).join('\n') +
-          `\n[file truncated at 2000 lines (${stat.size} bytes total) — pass offset/limit to read more]`
-        : await fs.readFile(filePath, 'utf8');
-      const lines = content.split('\n');
-      const start = (params.offset || 1) - 1;
-      const end = params.limit ? start + params.limit : lines.length;
-      const result = lines.slice(start, end).map((l,i) => `${start+i+1}: ${l}`).join('\n');
+      let result;
+      if (stat.size > READ_MAX_FILE_BYTES) {
+        const start = Math.max(1, Math.floor(Number(params.offset) || 1));
+        const wanted = params.limit ? Math.floor(Number(params.limit)) : READ_WINDOW_LINES;
+        const maxLines = Math.max(1, Math.min(READ_WINDOW_LINES, wanted || READ_WINDOW_LINES));
+        const win = await readFileWindow(filePath, start, maxLines);
+        result = win.lines.join('\n');
+        if (win.truncated) {
+          result += `\n[file truncated at ${win.lines.length} lines (${stat.size} bytes total) — pass offset/limit to read more]`;
+        }
+      } else {
+        const content = await fs.readFile(filePath, 'utf8');
+        const lines = content.split('\n');
+        const start = (params.offset || 1) - 1;
+        const end = params.limit ? start + params.limit : lines.length;
+        result = lines.slice(start, end).map((l,i) => `${start+i+1}: ${l}`).join('\n');
+      }
       toolCacheSet(cacheKey, result);
       return result;
     }
@@ -946,29 +1158,21 @@ const TOOLS = {
               try { sig.addEventListener('abort', onAbort, { once: true }); child.on('close', () => { try { sig.removeEventListener('abort', onAbort); } catch {} }); } catch {}
             }
           }
-          let stdout = '';
-          let stderr = '';
-          let truncated = false;
-          const MAX_OUT = 10 * 1024 * 1024;
+          const stdout = boundedOutput();
+          const stderr = boundedOutput();
           // Live terminal output: every chunk is relayed to the UI (the TUI
-          // streams it in a collapsible block) while the command runs, and the
-          // final accumulated output still lands in the tool result. The
-          // accumulated copy is capped at 10 MB; the live stream keeps going.
+          // streams it in a collapsible block) while the command runs. The
+          // final tool result keeps a bounded head+tail copy; the live stream
+          // keeps going.
           const stream = ctx && typeof ctx.stream === 'function' ? ctx.stream : null;
           child.stdout.on('data', d => {
             const t = d.toString();
-            if (!truncated) {
-              if (stdout.length + t.length > MAX_OUT) { stdout = stdout.slice(0, MAX_OUT); truncated = true; }
-              else stdout += t;
-            }
+            stdout.push(t);
             if (stream) { try { stream(t, 'out'); } catch {} }
           });
           child.stderr.on('data', d => {
             const t = d.toString();
-            if (!truncated) {
-              if (stderr.length + t.length > MAX_OUT) { stderr = stderr.slice(0, MAX_OUT); truncated = true; }
-              else stderr += t;
-            }
+            stderr.push(t);
             if (stream) { try { stream(t, 'err'); } catch {} }
           });
           let settled = false;
@@ -977,12 +1181,15 @@ const TOOLS = {
             settled = true;
             if (killTimer) clearTimeout(killTimer);
             let result = '';
-            if (stdout) result += stdout;
-            if (stderr) result += `\n[stderr]\n${stderr}`;
+            const out = stdout.text();
+            const err = stderr.text();
+            if (out) result += out;
+            if (err) result += `\n[stderr]\n${err}`;
             if (timedOut) result += `\n[timed out after ${Math.round(timeoutMs / 1000)}s — killed]`;
             else if (aborted) result += '\n[aborted by user]';
             else if (code !== 0) result += `\n[exit code: ${code}]`;
-            if (truncated) result += '\n[output truncated at 10 MB]';
+            if (stdout.truncated) result += `\n[stdout truncated: kept first 60 KB and last 40 KB of ${stdout.total} chars]`;
+            if (stderr.truncated) result += `\n[stderr truncated: kept first 60 KB and last 40 KB of ${stderr.total} chars]`;
             resolve(result || 'command completed');
           };
           // Windows sometimes keeps the PowerShell pipe open after taskkill.
@@ -1273,7 +1480,7 @@ const TOOLS = {
   },
   websearch: {
     name: 'websearch',
-    description: 'Web search. Uses Brave (BRAVE_API_KEY) or Tavily (TAVILY_API_KEY) when configured, then open-source SearXNG (set SEARXNG_URL or use public instances), then the DuckDuckGo HTML endpoint and Wikipedia — all no-key fallbacks. Returns top results with titles, URLs and snippets.',
+    description: 'Web search. Uses Brave (BRAVE_API_KEY) or Tavily (TAVILY_API_KEY) when configured, then TinyFish (free keyless mode, optional TINYFISH_API_KEY), then open-source SearXNG (set SEARXNG_URL or use public instances), then the DuckDuckGo HTML endpoint and Wikipedia. Returns top results with titles, URLs and snippets.',
     parameters: {
       query: { type: 'string', required: true, description: 'Search query' },
       count: { type: 'number', required: false, description: 'Max results 1-10 (default 6)' },
@@ -1282,23 +1489,26 @@ const TOOLS = {
       const q = String(params.query || '').trim();
       if (!q) return { error: 'websearch needs a non-empty query.' };
       const n = Math.max(1, Math.min(10, Number(params.count) || 6));
-      const decode = (s) => String(s || '').replace(/<[^>]+>/g, '').replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#x27;|&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').trim();
       try {
         // 1) Brave
         if (process.env.BRAVE_API_KEY) {
           const r = await fetch('https://api.search.brave.com/res/v1/web/search?q=' + encodeURIComponent(q) + '&count=' + n, { headers: { 'X-Subscription-Token': process.env.BRAVE_API_KEY, Accept: 'application/json' }, signal: AbortSignal.timeout(15000) });
           const j = /** @type {{web?: {results?: any[]}}} */ (await r.json());
-          const rows = (j.web && j.web.results || []).slice(0, n).map((x, i) => `${i + 1}. ${decode(x.title)}\n   ${x.url}\n   ${decode(x.description).slice(0, 220)}`);
+          const rows = (j.web && j.web.results || []).slice(0, n).map((x, i) => `${i + 1}. ${decodeSearchText(x.title)}\n   ${x.url}\n   ${decodeSearchText(x.description).slice(0, 220)}`);
           return rows.length ? rows.join('\n') : 'No results for "' + q + '".';
         }
         // 2) Tavily
         if (process.env.TAVILY_API_KEY) {
           const r = await fetch('https://api.tavily.com/search', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ api_key: process.env.TAVILY_API_KEY, query: q, max_results: n }), signal: AbortSignal.timeout(15000) });
           const j = /** @type {{results?: any[]}} */ (await r.json());
-          const rows = (j.results || []).slice(0, n).map((x, i) => `${i + 1}. ${decode(x.title)}\n   ${x.url}\n   ${decode(x.content).slice(0, 220)}`);
+          const rows = (j.results || []).slice(0, n).map((x, i) => `${i + 1}. ${decodeSearchText(x.title)}\n   ${x.url}\n   ${decodeSearchText(x.content).slice(0, 220)}`);
           return rows.length ? rows.join('\n') : 'No results for "' + q + '".';
         }
-        // 3) Open-source SearXNG (no key). Use SEARXNG_URL for a self-hosted
+        try {
+          const rows = await tinyFishSearch(q, n);
+          if (rows) return rows;
+        } catch {}
+        // 4) Open-source SearXNG (no key). Use SEARXNG_URL for a self-hosted
         // instance, SEARXNG_INSTANCES for a comma list, else a few public ones.
         const envUrl = String(process.env.SEARXNG_URL || '').trim();
         const envList = String(process.env.SEARXNG_INSTANCES || '').split(',').map(s => s.trim()).filter(Boolean);
@@ -1321,12 +1531,12 @@ const TOOLS = {
             if (!r.ok) continue;
             const j = /** @type {{results?: any[]}} */ (await r.json());
             const rows = (j.results || []).slice(0, n).map((x, i) =>
-              `${i + 1}. ${decode(x.title)}\n   ${x.url}\n   ${decode(x.content || x.snippet).slice(0, 220)}`);
+              `${i + 1}. ${decodeSearchText(x.title)}\n   ${x.url}\n   ${decodeSearchText(x.content || x.snippet).slice(0, 220)}`);
             if (rows.length) return rows.join('\n');
           } catch {}
         }
 
-        // 4) DuckDuckGo HTML fallback (no key)
+        // 5) DuckDuckGo HTML fallback (no key)
         try {
           const resp = await fetch('https://html.duckduckgo.com/html/?q=' + encodeURIComponent(q), { signal: AbortSignal.timeout(15000), headers: { 'User-Agent': 'Mozilla/5.0' } });
           const html = await resp.text();
@@ -1337,25 +1547,25 @@ const TOOLS = {
             let url = m[1];
             const u = url.match(/[?&]uddg=([^&]+)/);
             if (u) url = decodeURIComponent(u[1]);
-            rows.push(`${rows.length + 1}. ${decode(m[2])}\n   ${url}`);
+            rows.push(`${rows.length + 1}. ${decodeSearchText(m[2])}\n   ${url}`);
           }
-          const snips = [...html.matchAll(/class="result__snippet"[^>]*>([\s\S]*?)<\/a>/g)].map(x => decode(x[1]));
+          const snips = [...html.matchAll(/class="result__snippet"[^>]*>([\s\S]*?)<\/a>/g)].map(x => decodeSearchText(x[1]));
           const out = rows.map((r2, i) => snips[i] ? r2 + '\n   ' + snips[i].slice(0, 220) : r2);
           if (out.length) return out.join('\n');
         } catch {}
 
-        // 5) Wikipedia OpenSearch — free, keyless, and reliable for factual
+        // 6) Wikipedia OpenSearch — free, keyless, and reliable for factual
         // queries when every general search backend is blocked.
         try {
           const api = 'https://en.wikipedia.org/w/api.php?action=query&list=search&format=json&srlimit=' + n + '&srsearch=' + encodeURIComponent(q);
           const r = await fetch(api, { signal: AbortSignal.timeout(10000), headers: { 'User-Agent': 'LoomCode/1.7' } });
           const j = /** @type {{query?: {search?: any[]}}} */ (await r.json());
           const rows = (j.query && j.query.search || []).slice(0, n).map((x, i) =>
-            `${i + 1}. ${decode(x.title)} (Wikipedia)\n   https://en.wikipedia.org/wiki/${encodeURIComponent(String(x.title).replace(/ /g, '_'))}\n   ${decode(x.snippet).slice(0, 220)}`);
+            `${i + 1}. ${decodeSearchText(x.title)} (Wikipedia)\n   https://en.wikipedia.org/wiki/${encodeURIComponent(String(x.title).replace(/ /g, '_'))}\n   ${decodeSearchText(x.snippet).slice(0, 220)}`);
           if (rows.length) return rows.join('\n');
         } catch {}
 
-        return 'No results for "' + q + '" (set SEARXNG_URL to a self-hosted instance, or BRAVE_API_KEY / TAVILY_API_KEY for reliable search).';
+        return 'No results for "' + q + '" (TinyFish, SearXNG, DuckDuckGo, and Wikipedia are unavailable; set TINYFISH_API_KEY, SEARXNG_URL, BRAVE_API_KEY, or TAVILY_API_KEY).';
       } catch (e) {
         return { error: 'websearch failed: ' + e.message };
       }
@@ -1448,6 +1658,74 @@ const TOOLS = {
       // Handled entirely by the session's permission gate (the popup answer
       // becomes the tool result); this executor is a safety fallback.
       return String(params.question || '');
+    }
+  },
+  skill: {
+    name: 'skill',
+    description: 'Load the full instructions for one installed skill. Call this ONLY when a skill from the Skills list clearly and directly applies to the current task. Never load a skill because of one shared keyword or a general category match. Returns the SKILL.md body, the skill base directory, and a sample of supporting files.',
+    parameters: {
+      id: { type: 'string', required: true, description: 'Exact skill ID from the Skills list' },
+    },
+    async execute(params, ctx) {
+      const requested = String(params.id ?? params.name ?? params.skill ?? '').trim();
+      if (!requested) return { error: 'skill needs an installed skill ID.' };
+      const session = ctx && ctx.parentSession;
+      const { listSkills } = require('../skills/skills-manager');
+      const skills = listSkills();
+      const lower = requested.toLowerCase();
+      const match = skills.find((s) => s.id === requested)
+        || skills.find((s) => s.name === requested)
+        || skills.find((s) => s.id.toLowerCase() === lower || String(s.name || '').toLowerCase() === lower)
+        || skills.find((s) => path.basename(s.dir) === requested);
+      if (!match) {
+        const suggestions = skills
+          .filter((s) => s.id.toLowerCase().includes(lower) || lower.includes(s.id.toLowerCase()) || String(s.name || '').toLowerCase().includes(lower))
+          .slice(0, 5)
+          .map((s) => s.id);
+        return { error: 'Unknown skill "' + requested + '".' + (suggestions.length ? ' Did you mean: ' + suggestions.join(', ') + '?' : '') + ' Use the exact skill ID from the Skills list.' };
+      }
+      const disabled = new Set((session && session.config && session.config.skillDisabled) || []);
+      if (disabled.has(match.id) || disabled.has(match.name) || disabled.has(path.basename(match.dir))) {
+        return { error: 'Skill "' + match.id + '" is disabled. Enable it with /skills first.' };
+      }
+      try {
+        if (session && session.permissions && session.permissions.resolveKey('skill', match.id) === 'deny') {
+          return { error: 'Skill "' + match.id + '" is denied by permission rules.' };
+        }
+      } catch {}
+      const file = match.file || path.join(match.dir, 'SKILL.md');
+      let raw;
+      try {
+        raw = fsSync.readFileSync(file, 'utf8').replace(/^\uFEFF/, '');
+      } catch (e) {
+        return { error: 'Could not read skill "' + match.id + '": ' + e.message };
+      }
+      let body = raw.replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, '');
+      if (body.length > 30000) body = body.slice(0, 30000) + '\n\n[skill truncated at 30000 chars]';
+      let supporting = '';
+      if (!match.flat) {
+        const files = [];
+        const walk = (dir, prefix, depth) => {
+          if (files.length >= 10 || depth > 4) return;
+          let entries;
+          try { entries = fsSync.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+          for (const e of entries) {
+            if (files.length >= 10) break;
+            if (e.name === 'SKILL.md' || e.name.startsWith('.') || e.name === 'node_modules' || e.isSymbolicLink()) continue;
+            const rel = prefix ? prefix + '/' + e.name : e.name;
+            if (e.isDirectory()) walk(path.join(dir, e.name), rel, depth + 1);
+            else if (e.isFile()) files.push(rel);
+          }
+        };
+        walk(match.dir, '', 0);
+        if (files.length) supporting = '\n\nSupporting files (relative to the skill directory):\n' + files.map((f) => '- ' + f).join('\n');
+      }
+      if (session) {
+        const active = Array.isArray(session._activeSkill) ? session._activeSkill : [];
+        if (!active.includes(match.id)) session._activeSkill = active.concat([match.id]);
+      }
+      try { emit('trigger:skill', { skills: [match.id], latencyMs: 0 }); } catch {}
+      return '[Skill: ' + match.id + ']' + (match.name !== match.id ? '\nName: ' + match.name : '') + '\nDirectory: ' + match.dir + '\nDescription: ' + match.description + '\n\n' + body + supporting + '\n\nFollow these instructions for this task. Resolve relative paths against the skill directory.';
     }
   },
   task: {

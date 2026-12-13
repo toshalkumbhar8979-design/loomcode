@@ -8,7 +8,6 @@ const { loadConfig, saveConfig } = require('../config/settings');
 const { PermissionManager, normPathArg } = require('./permissions');
 const { emit } = require('./events');
 const hooks = require('./hooks');
-const { match: matchSkill } = require('../skills/skill-matcher.js');
 const { withDeadline } = require('./deadline');
 
 // Template written when LOOM.md is auto-created (or via /init).
@@ -299,9 +298,7 @@ class Session {
     if (mode === 'plan' || mode === 'chat' || mode === 'build') {
       if (this.mode === mode) return this.mode; // no rebuild if unchanged
       this.mode = mode;
-    this.systemPrompt = this.buildSystemPrompt();
-    this._skillBlock = ''; // per-turn skill injection (cleared on each send)
-    this._skillMatcher = null; // testable override: function(text) -> [skill]
+      this.systemPrompt = this.buildSystemPrompt();
     }
     return this.mode;
   }
@@ -328,7 +325,7 @@ class Session {
   // { provider, model } or null when nothing is available.
   autoSwitchModel(excludeProvider, options = {}) {
     const { loadConfig, getRecentModels, hasApiKey } = require('../config/settings');
-    const { PROVIDERS, PROVIDER_ORDER } = require('../providers/index.js');
+    const { PROVIDERS, PROVIDER_ORDER, isCustomProvider } = require('../providers/index.js');
     const cfg = loadConfig();
     const currentProvider = excludeProvider || cfg.provider;
     const currentModel = cfg.model?.[currentProvider];
@@ -360,7 +357,7 @@ class Session {
     // is the only configured key but choose a different, fast model first.
     // This is especially useful for NVIDIA NIM, where availability is per
     // model/account rather than per API key.
-    if (!candidates.length && options.includeSameProvider && hasApiKey(currentProvider)) {
+    if (!candidates.length && options.includeSameProvider && !isCustomProvider(currentProvider) && hasApiKey(currentProvider)) {
       const mods = (PROVIDERS[currentProvider] && PROVIDERS[currentProvider].models) || [];
       const ordered = mods.slice().sort((a, b) => {
         const af = (a.tags || []).includes('fast') ? 0 : 1;
@@ -372,7 +369,7 @@ class Session {
     }
     if (!candidates.length) {
       for (const p of PROVIDER_ORDER) {
-        if (p === currentProvider) continue;
+        if (p === currentProvider || isCustomProvider(p)) continue;
         if (!hasApiKey(p)) continue;
         const mods = (PROVIDERS[p] && PROVIDERS[p].models) || [];
         if (mods.length && !tried.includes(keyOf(p, mods[0].id))) {
@@ -409,7 +406,7 @@ class Session {
 ${memory}
 ${hasTools ? `
 When the user states a durable preference, correction, or project fact ("we use bun", "never touch X", "deploy via Y"), persist it yourself: append ONE dated bullet under the "## Remembered" heading of ./LOOM.md using the edit tool (create the heading if missing). Keep it terse; don't ask permission for obvious preferences. Don't store secrets or one-off task details.
-` : ''}${this.mode === 'build' ? `
+` : ''}${(this.mode === 'build' || this.mode === 'plan') ? `
 ## Skills
 ${this.loadSkills()}
 ` : ''}
@@ -520,29 +517,35 @@ ${this.mode === 'build' ? `- You have all tools available: read, write, edit, ba
   loadSkills() {
     try {
       const { listSkills } = require('../skills/skills-manager');
-      const skills = listSkills();
-      if (!skills.length) return '(No skills installed. Run /skills to see options.)';
-      // Compact index only — full instructions are injected per-turn by the
-      // skill matcher when the user's message matches a skill's keywords.
-      // Descriptions are capped so one verbose skill can't bloat the system
-      // prompt (and its cache prefix) on every turn.
-      return skills
-        .map((s) => {
-          let d = s.description || 'no description';
-          if (d.length > 80) d = d.slice(0, 77).trimEnd() + '…';
-          return `- ${s.name}: ${d}`;
-        })
-        .join('\n');
+      const disabled = new Set(this.config.skillDisabled || []);
+      const skills = listSkills().map((s) => ({
+        ...s,
+        description: String(s.description || '').replace(/\s+/g, ' ').trim(),
+      })).filter((s) => {
+        if (!s.description || s.description === '(no description)' || s.disableModelInvocation) return false;
+        if (disabled.has(s.id) || disabled.has(s.name)) return false;
+        try {
+          if (this.permissions && this.permissions.resolveKey('skill', s.id) === 'deny') return false;
+        } catch {}
+        return true;
+      });
+      if (!skills.length) return '(No enabled skills. Run /skills to install or enable one.)';
+      const lines = skills.map((s) => {
+        let d = s.description || 'no description';
+        if (d.length > 120) d = d.slice(0, 117).trimEnd() + '...';
+        const label = s.name && s.name !== s.id ? s.id + ' (' + s.name + ')' : s.id;
+        return `- ${label}: ${d}`;
+      });
+      lines.push(
+        '',
+        'Call the `skill` tool with the exact skill ID (the first value on each line) ONLY when one of these skills clearly and directly applies to the current request. Never load a skill because of a single shared keyword, a general category, or a hunch. If no skill clearly applies, do not call it.'
+      );
+      return lines.join('\n');
     } catch (e) {
       return '(Skills unavailable: ' + e.message + ')';
     }
   }
 
-  // Cache-stable system prompt: the per-turn skill block is the ONLY part of
-  // the system prefix that changes between turns. Keeping it out of the system
-  // string (injected into the last user message instead) means Anthropic's
-  // system-prompt cache_control breakpoint stays byte-identical across turns
-  // even when a different skill matches, so cache reads keep hitting.
   // Resolves the lazy primary/sandbox blocks once and caches them on
   // _resolvedPrimary/_resolvedSandbox so estimateTokens sees the same strings
   // that go out on the request.
@@ -667,28 +670,7 @@ ${this.mode === 'build' ? `- You have all tools available: read, write, edit, ba
     // user row, so the model sees the compacted history on this call.
     await this._flushPendingCompact(callbacks);
 
-    // Skill auto-trigger: if the user's message mentions a skill keyword
-    // (e.g. "slice", "gcode", "cad"), load the matched skill's instructions
-    // into the system prompt for this turn only. Zero LLM cost — pure
-    // keyword matching on frontmatter.
     this._activeSkill = [];
-    let skillBlock = '';
-    const t0 = Date.now();
-    // this._skillMatcher lets tests inject a fake matcher (avoid filesystem deps).
-    const hits = (this._skillMatcher || matchSkill)(text)
-      .filter(s => !(this.config.skillDisabled || []).includes(s.name));
-    if (hits.length) {
-      // hits from skill-matcher have shape {skill, score, matched}; test mocks may
-      // return plain skill objects. Normalize to plain skill objects.
-      this._activeSkill = hits.map(h => (h.skill || h).name); // newest-first for telemetry
-      skillBlock = '\n\n[Active skill for this turn: ' + this._activeSkill.join(', ') + ']\n' +
-        hits.map(h => (h.skill || h).instructions || (h.skill || h).description || '').join('\n\n') +
-        '\n\nFollow these instructions precisely.';
-      this._skillBlock = skillBlock;
-      emit('trigger:skill', { skills: this._activeSkill, latencyMs: Date.now() - t0 });
-    } else {
-      this._skillBlock = '';
-    }
 
     // userPromptSubmit hook: may veto the prompt outright, or inject extra
     // context (lint output, ticket data) appended to the user's message.
@@ -819,13 +801,12 @@ ${this.mode === 'build' ? `- You have all tools available: read, write, edit, ba
     for (const m of this.messages) chars += messageChars(m);
     chars += String(this.systemPrompt || '').length;
     chars += this._toolSchemaChars || 0;
-    // Per-turn system-prompt suffixes (agent/primary/sandbox) + the skill
-    // block ride on top of this.systemPrompt — include them or the estimate
-    // under-counts exactly the parts that grow the request.
+    // Per-turn system-prompt suffixes (agent/primary/sandbox) ride on top of
+    // this.systemPrompt; include them or the estimate under-counts the parts
+    // that grow the request.
     chars += (this._agentBlock || '').length;
     chars += (this._resolvedPrimary || '').length;
     chars += (this._resolvedSandbox || '').length;
-    chars += (this._skillBlock || '').length;
     return Math.ceil(chars / 4);
   }
 
@@ -1365,7 +1346,9 @@ ${this.mode === 'build' ? `- You have all tools available: read, write, edit, ba
       // appended in the original call order so the conversation history stays
       // deterministic.
       const outcomes = await mapLimit(toolCalls, this.config.maxParallelTools || 8, async (tc) => {
-        if (callbacks.onTool) callbacks.onTool(tc.name, tc.input, tc.id);
+        if (callbacks.onTool) {
+          try { await callbacks.onTool(tc.name, tc.input, tc.id); } catch {}
+        }
 
         // Doom-loop guard: three identical (tool, args) calls in a row means
         // the model is stuck repeating itself. The permission.doom_loop rule
@@ -1522,7 +1505,9 @@ ${this.mode === 'build' ? `- You have all tools available: read, write, edit, ba
           // subscribes once and the panel updates without a re-render cycle.
           try { emit('todos:changed', this.todos); } catch {}
         }
-        if (callbacks.onToolResult) callbacks.onToolResult(tc.name, outcome, tc.input, tc.id);
+        if (callbacks.onToolResult) {
+          try { await callbacks.onToolResult(tc.name, outcome, tc.input, tc.id); } catch {}
+        }
       }
     }
   }
@@ -1622,22 +1607,9 @@ ${this.mode === 'build' ? `- You have all tools available: read, write, edit, ba
     this.abortController = new AbortController();
     opts.signal = this.abortController.signal;
 
-    // Inject the per-turn skill block into the LAST user message of a wire
-    // copy (never this.messages) — keeps the system prompt byte-stable for
-    // prompt caching while still steering this one turn. Then age older tool
-    // results so a huge read/grep output from 20 turns ago stops costing
-    // full input price on every later call.
-    let wire = this.messages;
-    if (this._skillBlock) {
-      wire = wire.slice();
-      for (let i = wire.length - 1; i >= 0; i--) {
-        if (wire[i].role === 'user') {
-          wire[i] = Object.assign({}, wire[i], { content: String(wire[i].content || '') + this._skillBlock });
-          break;
-        }
-      }
-    }
-    wire = this.ageHistory(wire);
+    // Age older tool results so a huge read/grep output from 20 turns ago
+    // stops costing full input price on every later call.
+    const wire = this.ageHistory(this.messages);
 
     // OAuth access tokens are short-lived. Refresh before the request so a
     // long-running session never fails mid-turn with a stale credential.

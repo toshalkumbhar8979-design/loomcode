@@ -4,6 +4,74 @@ All notable changes to **Loom Code** are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.6] - 2026-12-08
+
+### Added
+- **`/attach <path>`** adds a file or image token from an explicit path, so
+  attachments work outside clipboard paste and Windows Explorer.
+- **`/fork`** now branches the active TUI session, saves the original, and
+  continues in the fork without restarting.
+- **`/doctor`** reports the version, runtime, platform, config, provider
+  credential, project memory, skills, attachment count, and active session.
+- **Keyless TinyFish web search.** `websearch` now uses TinyFish's free keyless
+  MCP endpoint before SearXNG, DuckDuckGo, and Wikipedia, and supports
+  `TINYFISH_API_KEY` for keyed MCP sessions.
+- **OpenCode-style model-driven skills.** The prompt now lists enabled skill
+  IDs, names, and descriptions, and the new read-only `skill` tool loads one
+  exact skill on demand: Markdown body without frontmatter, base directory,
+  and up to ten supporting file paths. Discovery walks nested skill packs and
+  root-level `.md` skills, parses quoted/block frontmatter, and honors
+  `disable-model-invocation`. `/skills` now links to `https://skills.sh`.
+- **Custom OpenAI-compatible providers.** `/connect` now offers
+  `+ OpenAI-compatible...` and walks name → base URL → model ID, including
+  local servers such as Ollama, LM Studio, vLLM, and Atomic Chat. Entries are
+  saved under `customProviders`, registered immediately, and keyless by default
+  (optional `/key` or `<ID>_API_KEY`). Bare origins gain `/v1`, model IDs are
+  sent verbatim, `/models` can add more IDs, and `/baseurl`, `/providers`, and
+  `/doctor` understand custom entries. A custom entry can override a same-ID
+  models.dev provider but never a built-in, and custom endpoints stay out of
+  automatic budget routing.
+
+### Fixed
+- **Unrelated skills no longer auto-load.** Removed the substring/keyword
+  alias matcher and its per-turn instruction injection; skills are selected by
+  the model from context instead of firing on one shared word.
+- **Skill toggles and installs apply immediately.** `/skills` now rebuilds the
+  system prompt after an install, removal, or on/off toggle, so the model sees
+  the updated skill list without a mode switch.
+- **The composer caret is a solid block again.** A bad encoding replacement in
+  the splash and active prompt had shipped `\uFFFD-^` as the cursor; both paths
+  now use the shared `GLYPH.caret`. A replacement glyph in the primary-agent
+  delegation error was cleaned up too.
+- **`/doctor` honors `LOOM_CONFIG_DIR`** when reporting the active config file.
+
+### Performance
+- **Large `read` calls stream a bounded window.** `offset`/`limit` no longer
+  load a whole multi-megabyte file before slicing; reads stop at the requested
+  line window (or 2000 lines / 4 MB) and decode UTF-8 incrementally.
+- **Bash output keeps a bounded head+tail buffer.** The result no longer
+  accumulates up to 20 MB before the 100 KB tool cap; the real tail survives
+  instead of a cut-off prefix.
+- **Streaming updates patch the assistant row once per flush** instead of
+  rebuilding the message array up to four times, and message patching copies
+  only the changed slot.
+- **Streaming Markdown reuses parsed rows.** Complete block and code rows keep
+  object identity across token flushes, so the renderer keeps existing terminal
+  rows and only rebuilds the growing tail.
+- **Bash diff capture is asynchronous and keyed by tool call.** Git snapshots
+  no longer block the event loop, parallel calls keep separate baselines, and
+  denied/error calls discard their baseline without running `git diff`.
+- **Attachment token scans are cached**, repeated session-store saves reuse the
+  cached git project root, and binary detection no longer copies the whole
+  buffer.
+- **Markdown and token caches are byte-bounded**, so long streaming code blocks
+  and large pasted drafts no longer pin every intermediate copy in memory.
+
+### Tests
+- 54 interactive TUI tests, 424 unit tests (2 skipped) across 38 files, and the
+  full 9-scenario offline harness pass, including model-loaded skills and
+  custom-provider setup coverage.
+
 ## [1.8.5] - 2026-12-06
 
 ### Added

@@ -8,6 +8,9 @@ import {
   buildFileDiff,
   snapshotBefore,
   snapshotAfter,
+  snapshotBashBefore,
+  diffBashAfter,
+  discardBashSnapshot,
   clearFileDiffs,
   formatDiffCount,
   toSideBySide,
@@ -73,6 +76,13 @@ test("snapshotBefore keeps the original baseline for repeated edits", () => {
   expect(d.added).toBe(2);
   expect(d.lines.filter(l => l.kind === "del").map(l => l.text)).toEqual(["two", "three"]);
   expect(d.lines.filter(l => l.kind === "add").map(l => l.text)).toEqual(["TWO", "THREE"]);
+});
+
+test("bash diff capture is async and call-keyed", async () => {
+  await expect(snapshotBashBefore("git status --short", "call-ro")).resolves.toBe(false);
+  discardBashSnapshot("call-ro");
+  await expect(diffBashAfter("call-ro")).resolves.toEqual([]);
+  await expect(diffBashAfter("call-missing")).resolves.toEqual([]);
 });
 
 test("isReadOnlyBash: skips snapshots for inspection commands but not writes", () => {

@@ -41,7 +41,7 @@ function fakeGit(files, commit) {
   };
 }
 
-const SKILL_MD = "name: tskill\ndescription: test skill\n\nbody\n";
+const SKILL_MD = "---\nname: tskill\ndescription: test skill\n---\n\nbody\n";
 
 test("local installs do not need trust approval", () => {
   const src = path.join(cfgDir, "local-skill");
@@ -49,6 +49,10 @@ test("local installs do not need trust approval", () => {
   const res = manager.installSkill(src);
   expect(res.installed).toBe(true);
   expect(manager.listSkills().some((s) => s.name === "tskill")).toBe(true);
+
+  const removed = manager.removeSkill("tskill");
+  expect(removed.removed).toBeDefined();
+  expect(manager.listSkills().some((s) => s.name === "tskill")).toBe(false);
 });
 
 test("remote installs are blocked until --trust, then pinned to the commit", () => {
@@ -88,7 +92,7 @@ test("installSkill finds a skill nested under skill/ and keeps SKILL.md intact",
   expect(fs.existsSync(installed)).toBe(true);
 });
 
-test("listSkills: detects read-only agents-dir skills (global source)", () => {
+test("listSkills: detects read-only agents-dir skills (agents source)", () => {
   const agentsDir = fs.mkdtempSync(path.join(os.tmpdir(), "loom-agents-"));
   const prev = process.env.LOOM_AGENTS_DIR;
   process.env.LOOM_AGENTS_DIR = agentsDir;
@@ -98,6 +102,50 @@ test("listSkills: detects read-only agents-dir skills (global source)", () => {
     const agentsEntry = list.find((s) => s.name === "cad");
     expect(agentsEntry).toBeDefined();
     expect(agentsEntry.source).toBe("agents");
+  } finally {
+    if (prev === undefined) delete process.env.LOOM_AGENTS_DIR; else process.env.LOOM_AGENTS_DIR = prev;
+    try { fs.rmSync(agentsDir, { recursive: true, force: true }); } catch {}
+  }
+});
+
+test("listSkills: recursive SKILL.md discovery, flat .md files, and frontmatter parsing", () => {
+  const agentsDir = fs.mkdtempSync(path.join(os.tmpdir(), "loom-agents-"));
+  const prev = process.env.LOOM_AGENTS_DIR;
+  process.env.LOOM_AGENTS_DIR = agentsDir;
+  const root = path.join(agentsDir, ".agents", "skills");
+  try {
+    fakeRepo(root, {
+      "teams/release/SKILL.md": '---\nname: "Release Team"\ndescription: >-\n  line one\n  line two\n---\n\nbody\n',
+      "group/SKILL.md": "name: group\ndescription: grouped skill\n\nbody\n",
+      "quiet/SKILL.md": "---\nname: quiet\ndescription: quiet skill\ndisable-model-invocation: true\n---\n\nbody\n",
+      "auto/SKILL.md": "---\nname: auto\ndescription: auto skill\nmetadata:\n  opencode/autoinvoke: false\n---\n\nbody\n",
+      "bom/SKILL.md": "\uFEFF---\nname: BOM Skill\ndescription: byte order mark\n---\n\nbody\n",
+      ".hidden/SKILL.md": "name: hidden\ndescription: hidden skill\n\nbody\n",
+      "node_modules/pkg/SKILL.md": "name: pkg\ndescription: dependency skill\n\nbody\n",
+    });
+    fs.writeFileSync(path.join(root, "review.md"), "---\nname: review\ndescription: flat review skill\n---\n\nbody\n", "utf8");
+
+    const list = manager.listSkills();
+    const release = list.find((s) => s.id === "release");
+    expect(release).toBeDefined();
+    expect(release.name).toBe("Release Team");
+    expect(release.description).toBe("line one line two");
+    expect(release.source).toBe("agents");
+    expect(release.flat).toBe(false);
+    expect(path.basename(release.dir)).toBe("release");
+
+    const review = list.find((s) => s.id === "review");
+    expect(review).toBeDefined();
+    expect(review.flat).toBe(true);
+    expect(review.file).toBe(path.join(root, "review.md"));
+    expect(review.description).toBe("flat review skill");
+
+    expect(list.some((s) => s.id === "group")).toBe(true);
+    expect(list.find((s) => s.id === "quiet").disableModelInvocation).toBe(true);
+    expect(list.find((s) => s.id === "auto").disableModelInvocation).toBe(true);
+    expect(list.find((s) => s.id === "bom").name).toBe("BOM Skill");
+    expect(list.some((s) => s.id === "hidden")).toBe(false);
+    expect(list.some((s) => s.id === "pkg")).toBe(false);
   } finally {
     if (prev === undefined) delete process.env.LOOM_AGENTS_DIR; else process.env.LOOM_AGENTS_DIR = prev;
     try { fs.rmSync(agentsDir, { recursive: true, force: true }); } catch {}

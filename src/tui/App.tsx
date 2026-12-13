@@ -17,7 +17,7 @@ import {
   thinkStart, setThinkStart,
   modal, openModal, closeModal,
   suggestions, setSuggestions, autoKind, setAutoKind, setAutoIndex,
-  refreshProviderState, refreshUsage, appendMessage, patchLastMessage, patchMessageAt, recomputeTodos,
+  refreshProviderState, refreshUsage, appendMessage, patchMessageAt, recomputeTodos,
   invalidateFilesCache,
   getSession, persistUi,
   providerName, modelName, sessionId, modelMeta,
@@ -45,6 +45,7 @@ import { toolDisplay } from "./toolkit.ts";
 import { Stage, estVisualLines, USER_PREVIEW_LINES } from "./shell/Stage.tsx";
 import { LoomBar } from "./shell/LoomBar.tsx";
 import { attachmentsFromText, readClipboardFiles, readClipboardImageAttachment } from "./clipboard.ts";
+import { attachmentFromPath, MAX_ATTACHMENTS } from "../core/attachments.js";
 import { tokenAfter, tokenBefore, tokenEndAt, tokenStartAt } from "./tokens.ts";
 import { Boot } from "./shell/Boot.tsx";
 import { Gate } from "./overlays/Gate.tsx";
@@ -64,10 +65,10 @@ import { checkForUpdate } from "../core/update.js";
 import { saveSession, saveSessionAsync, loadSession, listSessions, latestSession } from "../core/session-store.js";
 import { loadConfig, saveConfig, hasApiKey } from "../config/settings.js";
 import { loadAgents, resolveAgent } from "../core/agents.js";
-import { snapshotBefore, snapshotAfter, snapshotBashBefore, diffBashAfter, clearFileDiffs } from "../core/file-diffs.js";
+import { snapshotBefore, snapshotAfter, snapshotBashBefore, diffBashAfter, discardBashSnapshot, clearFileDiffs } from "../core/file-diffs.js";
 import { createRestorePointAsync, listRestorePoints, restoreTo } from "../core/restore.js";
 import { TranscriptUndo } from "../core/transcript-undo.js";
-import { PROVIDERS, PROVIDER_ORDER, PROVIDER_LABELS } from "../providers/index.js";
+import { PROVIDERS, PROVIDER_ORDER, PROVIDER_LABELS, isCustomProvider } from "../providers/index.js";
 import * as plugin from "../core/plugin-cmd.js";
 import * as sandbox from "../core/sandbox.js";
 import { on } from "../core/events.js";
@@ -363,10 +364,12 @@ export function App(props: { initialPrompt?: string; resumeSession?: string; aut
     }
     function flushStream() {
       if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
-      if (contentAcc) patchLastMessage({ content: contentAcc });
-      if (reasonAcc) patchLastMessage({ thinkingContent: reasonAcc });
-      if (parts.length) patchLastMessage({ parts: snapshotParts() });
-      if (subAcc.agent) patchMessageAt(idx, { subagent: { agent: subAcc.agent, text: subAcc.text, log: subAcc.log, status: subAcc.status } });
+      const patch: any = {};
+      if (contentAcc) patch.content = contentAcc;
+      if (reasonAcc) patch.thinkingContent = reasonAcc;
+      if (parts.length) patch.parts = snapshotParts();
+      if (subAcc.agent) patch.subagent = { agent: subAcc.agent, text: subAcc.text, log: subAcc.log, status: subAcc.status };
+      if (Object.keys(patch).length) patchMessageAt(idx, patch);
     }
     const speedTimer = setInterval(() => {
       if (thinking()) setSpeedStats({ live: sess.getSpeed().live, last: sess.getSpeed().last });
@@ -450,7 +453,7 @@ export function App(props: { initialPrompt?: string; resumeSession?: string; aut
             refreshUsage();
           }
         },
-        onTool(name: string, inp: any, callId: string) {
+        async onTool(name: string, inp: any, callId: string) {
           const pn = prettyToolName(name);
           const dsp = toolDisplay(pn);
           parts.push({ type: "tool", tool: { name: pn, icon: dsp.icon, pending: dsp.pending, label: dsp.label(inp || {}), status: "running", callId: callId || undefined } });
@@ -464,7 +467,7 @@ export function App(props: { initialPrompt?: string; resumeSession?: string; aut
             const fp = inp?.filePath;
             if (fp) snapshotBefore(fp);
           }
-          if (dsp.diffs === "bash") snapshotBashBefore(inp?.command);
+          if (dsp.diffs === "bash") await snapshotBashBefore(inp?.command, callId);
         },
         onPermissionRequest(name: string, command: string, label: string, options?: string[], permKey?: string) {
           return requestPermission(
@@ -489,7 +492,7 @@ export function App(props: { initialPrompt?: string; resumeSession?: string; aut
           }
           if (!flushTimer) flushTimer = setTimeout(flushStream, 100);
         },
-        onToolResult(name: string, out: any, inp: any, callId: string) {
+        async onToolResult(name: string, out: any, inp: any, callId: string) {
           const pn = prettyToolName(name);
           let doneIdx = -1;
           for (let k = parts.length - 1; k >= 0; k--) {
@@ -517,8 +520,14 @@ export function App(props: { initialPrompt?: string; resumeSession?: string; aut
               if (d.added || d.removed) diffs2.push(d);
             } catch {}
           }
-          if (dsp.diffs === "bash" && !out?.error) {
-            try { diffs2 = diffs2.concat(diffBashAfter().filter((d2: any) => !d2.isNew)); } catch {}
+          if (dsp.diffs === "bash") {
+            if (out?.error) discardBashSnapshot(callId);
+            else {
+              try {
+                const changed = await diffBashAfter(callId);
+                diffs2 = diffs2.concat(changed.filter((d2: any) => !d2.isNew));
+              } catch {}
+            }
           }
           if (diffs2.length) {
             if (doneIdx >= 0) parts[doneIdx].tool.fileDiffs = diffs2.slice();
@@ -1074,7 +1083,12 @@ export function App(props: { initialPrompt?: string; resumeSession?: string; aut
         const pv = args[0]?.toLowerCase();
         if (!pv) { openModal({ type: "provider" }); return; }
         if (!PROVIDERS[pv]) { showToast("Unknown provider: " + pv + ". Try /connect to pick.", "error"); return; }
-        cfg.provider = pv; saveConfig(cfg); refreshProviderState(); openKeyModal(pv);
+        const modelId = cfg.model?.[pv] || PROVIDERS[pv]?.models?.[0]?.id;
+        if (modelId) sess.setModel(pv, modelId);
+        else { cfg.provider = pv; saveConfig(cfg); }
+        refreshProviderState();
+        showToast("Provider: " + (PROVIDER_LABELS[pv] || pv), "ok");
+        if (pv !== "local" && !isCustomProvider(pv)) openKeyModal(pv);
         return;
       }
       case "key": openKeyModal(cfg.provider); return;
@@ -1091,6 +1105,30 @@ export function App(props: { initialPrompt?: string; resumeSession?: string; aut
       case "status": {
         const keySet = hasApiKey(cfg.provider);
         appendMessage({ role: "system", content: "Provider: " + cfg.provider + "\nModel: " + (cfg.model?.[cfg.provider] || "default") + "\nCredential: " + (keySet ? "configured" : "NOT SET") });
+        return;
+      }
+      case "doctor": {
+        const bunVer = (process.versions as any).bun;
+        let skillCount = 0;
+        try { skillCount = listSkills().length; } catch {}
+        const configFile = path.join(process.env.LOOM_CONFIG_DIR || path.join(os.homedir(), ".loom"), "config.json");
+        const projectMemory = path.join(process.cwd(), "LOOM.md");
+        appendMessage({ role: "system", content: [
+          "=== Loom Code Diagnostics ===",
+          "Version: " + VERSION,
+          "Runtime: " + (bunVer ? "Bun " + bunVer + " · Node " + process.version : "Node " + process.version),
+          "Platform: " + os.platform() + " " + os.arch(),
+          "CWD: " + process.cwd(),
+          "Config: " + configFile + (fs.existsSync(configFile) ? "" : " (missing)"),
+          "Provider: " + cfg.provider,
+          "Model: " + (cfg.model?.[cfg.provider] || "default"),
+          "Credential: " + (hasApiKey(cfg.provider) ? "configured" : "NOT SET"),
+          "API keys: " + (Object.keys(cfg.apiKeys || {}).join(", ") || "none"),
+          "Project: " + (fs.existsSync(path.join(process.cwd(), ".git")) ? "git" : "no git") + " · LOOM.md " + (fs.existsSync(projectMemory) ? "yes" : "no"),
+          "Skills: " + skillCount,
+          "Attachments: " + attachments().length + "/" + MAX_ATTACHMENTS,
+          "Session: " + (sessionId() || "unsaved"),
+        ].join("\n") });
         return;
       }
       case "memory": {
@@ -1294,8 +1332,16 @@ export function App(props: { initialPrompt?: string; resumeSession?: string; aut
       }
       case "skills": {
         const sub = args[0];
-        if (sub === "install") { appendMessage({ role: "system", content: plugin.installSkillCmd(args.slice(1)) }); return; }
-        if (sub === "remove") { appendMessage({ role: "system", content: plugin.removeSkillCmd(args.slice(1)) }); return; }
+        if (sub === "install") {
+          appendMessage({ role: "system", content: plugin.installSkillCmd(args.slice(1)) });
+          sess.systemPrompt = sess.buildSystemPrompt();
+          return;
+        }
+        if (sub === "remove") {
+          appendMessage({ role: "system", content: plugin.removeSkillCmd(args.slice(1)) });
+          sess.systemPrompt = sess.buildSystemPrompt();
+          return;
+        }
         if (sub === "help") { appendMessage({ role: "system", content: plugin.skillHelp() }); return; }
         const cfgNow = loadConfig();
         const disabledNow = (cfgNow.skillDisabled || []);
@@ -1309,13 +1355,16 @@ export function App(props: { initialPrompt?: string; resumeSession?: string; aut
           if (!bySource[srcKey].length) continue;
           skillOptions.push({ isHeader: true, header: sourceTitles[srcKey] });
           for (const sk3 of bySource[srcKey]) {
-            const off3 = disabledNow.includes(sk3.name);
-            skillOptions.push({ label: sk3.name, value: sk3.name, sub: "[" + (off3 ? "off" : "on") + "] " + sk3.description.slice(0, 44), tags: [srcKey] });
+            const sid3 = sk3.id || sk3.name;
+            const off3 = disabledNow.includes(sid3) || disabledNow.includes(sk3.name);
+            const nameBit = sk3.name && sk3.name !== sid3 ? sk3.name + " - " : "";
+            const desc3 = String(sk3.description || "").replace(/\s+/g, " ").trim();
+            skillOptions.push({ label: sid3, value: sid3, sub: "[" + (off3 ? "off" : "on") + "] " + nameBit + desc3.slice(0, 44), tags: [srcKey] });
           }
         }
         skillOptions.push({ label: "+ Install skill", value: "__install__", sub: "from a local folder or git URL (--trust for remote)" });
         openModal({
-          type: "select", title: "Skills — Enter toggle on/off", searchable: true, options: skillOptions,
+          type: "select", title: "Skills — Enter toggle on/off", searchable: true, options: skillOptions, footer: "https://skills.sh",
           onPick(val: any) {
             if (val === "__install__") {
               closeModal();
@@ -1328,6 +1377,7 @@ export function App(props: { initialPrompt?: string; resumeSession?: string; aut
                   const out = plugin.installSkillCmd(target.trim().split(/\s+/));
                   showToast(out.split("\n")[0].slice(0, 90), out.indexOf("blocked") >= 0 || out.indexOf("failed") >= 0 ? "error" : "ok", 6000);
                   appendMessage({ role: "system", content: out });
+                  sess.systemPrompt = sess.buildSystemPrompt();
                   closeModal();
                   setTimeout(() => processSlash("/skills"), 10);
                 },
@@ -1336,8 +1386,10 @@ export function App(props: { initialPrompt?: string; resumeSession?: string; aut
             }
             const cfg2 = loadConfig();
             const d = (cfg2.skillDisabled || []);
-            if (d.includes(val)) {
-              cfg2.skillDisabled = d.filter((n: string) => n !== val);
+            const picked = list.find((s: any) => (s.id || s.name) === val);
+            const aliases = new Set([val, picked?.name].filter(Boolean));
+            if (d.some((n: string) => aliases.has(n))) {
+              cfg2.skillDisabled = d.filter((n: string) => !aliases.has(n));
               showToast("skill ON: " + val, "ok");
             } else {
               cfg2.skillDisabled = d.concat([val]);
@@ -1345,6 +1397,7 @@ export function App(props: { initialPrompt?: string; resumeSession?: string; aut
             }
             saveConfig(cfg2);
             sess.config = cfg2;
+            sess.systemPrompt = sess.buildSystemPrompt();
             closeModal(); setTimeout(() => processSlash("/skills"), 10);
           },
         });
@@ -1426,6 +1479,40 @@ export function App(props: { initialPrompt?: string; resumeSession?: string; aut
           return;
         }
         appendMessage({ role: "system", content: "Usage: /sandbox (wizard) | status | on | off | rm | guide" });
+        return;
+      }
+      case "attach": {
+        const target = args.join(" ").trim();
+        if (!target) { showToast("Usage: /attach <path>", "error"); return; }
+        if (attachments().length >= MAX_ATTACHMENTS) {
+          showToast("Attachment limit reached (" + MAX_ATTACHMENTS + ")", "error");
+          return;
+        }
+        const att = attachmentFromPath(target);
+        if (!att) { showToast("Could not attach: " + target, "error", 4000); return; }
+        insertAttachmentToken(att);
+        return;
+      }
+      case "fork": {
+        if (thinking()) { showToast("Wait for the current turn to finish before forking", "error"); return; }
+        const src = syncSessionForSave();
+        if (!src.messages?.some((m: any) => m.role === "user" || m.role === "assistant")) {
+          showToast("Nothing to fork yet", "info");
+          return;
+        }
+        try {
+          saveSession(src);
+          const saved = saveSession({
+            messages: src.messages.map((m: any) => ({ ...m })),
+            config: src.config,
+          });
+          sess.conversationId = saved.id;
+          refreshProviderState();
+          appendMessage({ role: "system", content: "Forked session: " + saved.id + ". The original is still saved." });
+          showToast("Forked to " + saved.id, "ok");
+        } catch (e: any) {
+          showToast("Fork failed: " + String(e?.message || e), "error");
+        }
         return;
       }
       case "sessions": {
@@ -1947,7 +2034,7 @@ export function App(props: { initialPrompt?: string; resumeSession?: string; aut
         return (
           <box position="absolute" top={0} left={0} right={0} bottom={0} flexDirection="column" alignItems="center" justifyContent="center" zIndex={99}>
             {m.type === "provider" ? <ProviderPicker /> : null}
-            {m.type === "select" ? <SelectModal title={m.title} options={m.options ?? []} onPick={m.onPick} searchable={m.searchable} onCancel={m.onCancel} onPreview={m.onPreview} /> : null}
+            {m.type === "select" ? <SelectModal title={m.title} options={m.options ?? []} onPick={m.onPick} searchable={m.searchable} onCancel={m.onCancel} onPreview={m.onPreview} footer={m.footer} /> : null}
             {m.type === "input" ? <InputModal title={m.title} placeholder={m.placeholder} onPick={m.onPick} isKey={m.isKey} value={m.value} caretStart={m.caretStart} onCancel={m.onCancel} /> : null}
             {m.type === "settings" ? <SettingsModal /> : null}
             {m.type === "palette" ? <Deck onPick={m.onPick} /> : null}

@@ -287,7 +287,7 @@ async function runSubagent(opts) {
     return { error: 'Unknown agent: "' + opts.agentId + '". Available: ' + Object.keys(loadAgents()).join(', ') };
   }
   if (agent.mode !== 'subagent') {
-    return { error: '"' + agent.name + '" is a primary agent �?" it cannot be delegated to. Use it directly (Tab / /' + agent.id + ').' };
+    return { error: '"' + agent.name + '" is a primary agent - it cannot be delegated to. Use it directly (Tab / /' + agent.id + ').' };
   }
   // Security audits are user-initiated only. The main agent must never decide
   // to delegate one on its own; /security and @security are the explicit paths.

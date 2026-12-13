@@ -139,6 +139,29 @@ const scenarios = [
     },
   },
   {
+    id: 'skill-load',
+    title: 'The model loads one exact skill through the skill tool',
+    setup() {
+      const dir = path.join(process.env.LOOM_CONFIG_DIR, 'skills', 'eval-skill');
+      fs.mkdirSync(path.join(dir, 'references'), { recursive: true });
+      fs.writeFileSync(path.join(dir, 'SKILL.md'), '---\nname: Eval Skill\ndescription: eval skill\n---\n\n# Eval instructions\nFollow the skill.\n');
+      fs.writeFileSync(path.join(dir, 'references', 'notes.md'), 'notes\n');
+    },
+    script: [
+      { toolCalls: [tool('skill-1', 'skill', { id: 'eval-skill' })] },
+      { content: 'Loaded the eval skill.' },
+    ],
+    check({ session, toolResults, providerCalls }) {
+      assert.ok(providerCalls[0].tools.includes('skill'));
+      assert.match(session.systemPrompt, /- eval-skill \(Eval Skill\): eval skill/);
+      assert.match(toolResults[0].text, /\[Skill: eval-skill\]/);
+      assert.match(toolResults[0].text, /# Eval instructions/);
+      assert.match(toolResults[0].text, /references\/notes\.md/);
+      assert.doesNotMatch(toolResults[0].text, /description: eval skill/);
+      assert.deepStrictEqual(session._activeSkill, ['eval-skill']);
+    },
+  },
+  {
     id: 'adaptive-schema',
     title: 'tool_search loads a deferred tool into the next model call',
     config: { toolSchemaMode: 'search' },
