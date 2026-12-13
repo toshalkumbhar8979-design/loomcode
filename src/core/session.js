@@ -5,6 +5,7 @@ const { getModelMeta } = require('../providers');
 const { getToolDefinitions, getAllToolDefinitions, selectToolDefinitions, executeTool } = require('../tools');
 const { agentToolAllowed, filterToolDefs } = require('./agents');
 const { loadConfig, saveConfig } = require('../config/settings');
+const { resolveSkill } = require('../skills/skills-manager');
 const { PermissionManager, normPathArg } = require('./permissions');
 const { emit } = require('./events');
 const hooks = require('./hooks');
@@ -1386,11 +1387,21 @@ ${this.mode === 'build' ? `- You have all tools available: read, write, edit, ba
                           websearch:'websearch', browser:'browser', todoread:'read' }[tc.name]
                           || (tc.name.indexOf('mcp__') === 0 ? 'mcp' : undefined);
         const isMcpAdd = tc.name === 'mcp' && tc.input && tc.input.action === 'add';
+        let approvedSkill = null;
         if (permKey || isMcpAdd) {
           // MCP tool calls are gated by the 'mcp' permission key with the
           // FULL tool name as the pattern arg (mcp__github__search), so the
           // user can allow exactly one server/tool.
-          const arg = permKey === 'mcp' ? tc.name : this.permissions.permissionArg(tc.name, tc.input || {});
+          let arg = permKey === 'mcp' ? tc.name : this.permissions.permissionArg(tc.name, tc.input || {});
+          if (permKey === 'skill') {
+            try {
+              const skill = resolveSkill(arg);
+              if (skill) {
+                arg = skill.id;
+                approvedSkill = skill;
+              }
+            } catch {}
+          }
           let action = this.permissions.resolve(tc.name, arg);
           // mcp add spawns arbitrary stdio servers with optional env secrets —
           // always ask unless the user saved a rule for the exact command.
@@ -1451,15 +1462,25 @@ ${this.mode === 'build' ? `- You have all tools available: read, write, edit, ba
           }
         }
 
-        // The permission gate above is the interactive check; mark the command
-        // as approved so the tool-layer safety filter doesn't double-block
-        // commands the user explicitly allowed.
-        const input = (tc.name === 'bash' || tc.name === 'sandbox' || isMcpAdd) ? { ...tc.input, _approved: true } : tc.input;
         // preToolUse hook: a user-configured command may veto this call.
         try {
           const gate = await hooks.runHook('preToolUse', { tool: tc.name, input: tc.input });
           if (gate.blocked) return { tc, outcome: { error: 'Blocked by preToolUse hook.' + (gate.reason ? ' ' + gate.reason : '') } };
         } catch {}
+        // The permission gate above is the interactive check; mark the command
+        // as approved so the tool-layer safety filter doesn't double-block
+        // commands the user explicitly allowed.
+        let input = tc.input;
+        if (approvedSkill) {
+          let current = null;
+          try { current = resolveSkill(approvedSkill.id); } catch {}
+          if (!current || current.file !== approvedSkill.file) {
+            return { tc, outcome: { error: `Skill "${approvedSkill.id}" changed while approval was pending. Retry the call.` } };
+          }
+          input = { ...(tc.input || {}), id: approvedSkill.id };
+        } else if (tc.name === 'bash' || tc.name === 'sandbox' || isMcpAdd) {
+          input = { ...tc.input, _approved: true };
+        }
         const outcome = await executeTool(tc.name, input, this.mode, {
           parentSession: this,
           cwd: this.cwd || process.cwd(),

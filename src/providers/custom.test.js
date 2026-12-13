@@ -95,6 +95,27 @@ test("custom base URL wins over baseUrls and setBaseUrl edits the definition", (
   expect(settings.getBaseUrl("atomic-chat")).toBe("http://127.0.0.1:1339/v1");
 });
 
+test("setBaseUrl: canonical ID updates a mixed-case custom definition", () => {
+  fs.writeFileSync(CONFIG_FILE, JSON.stringify({
+    provider: "atomic-chat",
+    model: { "atomic-chat": MODEL },
+    customProviders: {
+      "Atomic-Chat": { name: "Atomic Chat", baseUrl: BASE, models: [MODEL] },
+    },
+    baseUrls: {
+      "Atomic-Chat": "http://127.0.0.1:9998/v1",
+      "atomic-chat": "http://127.0.0.1:9999/v1",
+    },
+  }, null, 2));
+
+  settings.setBaseUrl("atomic-chat", "http://127.0.0.1:1444");
+  const saved = JSON.parse(fs.readFileSync(CONFIG_FILE, "utf8"));
+  expect(saved.customProviders["Atomic-Chat"].baseUrl).toBe("http://127.0.0.1:1444");
+  expect(saved.baseUrls?.["Atomic-Chat"]).toBeUndefined();
+  expect(saved.baseUrls?.["atomic-chat"]).toBeUndefined();
+  expect(settings.getBaseUrl("atomic-chat")).toBe("http://127.0.0.1:1444/v1");
+});
+
 test("mergeCustomProviders: updates endpoint/models and removes stale entries", () => {
   writeConfig({
     "atomic-chat": { name: "Atomic Chat", baseUrl: "http://127.0.0.1:1338/v1", models: [MODEL, "second-model"] },
@@ -131,16 +152,53 @@ test("custom provider overrides a registry provider and restores it on removal",
   expect(index.isCustomProvider("atomic-chat")).toBe(false);
   expect(index.PROVIDERS["atomic-chat"].models.map((m) => m.id)).toEqual(["registry-model"]);
 
+  const router = new index.ProviderRouter();
+  router.use("atomic-chat");
   writeConfig({ "atomic-chat": { name: "Atomic Chat", baseUrl: BASE, models: [MODEL] } });
   expect(index.mergeCustomProviders()).toBe(1);
   expect(index.isCustomProvider("atomic-chat")).toBe(true);
   expect(index.PROVIDERS["atomic-chat"].models.map((m) => m.id)).toEqual([MODEL]);
+  const customChat = index.PROVIDERS["atomic-chat"].chat;
+  expect(router.getChatFn()).toBe(customChat);
 
   writeConfig({});
   expect(index.mergeCustomProviders()).toBe(0);
   expect(index.isCustomProvider("atomic-chat")).toBe(false);
   expect(index.PROVIDERS["atomic-chat"].models.map((m) => m.id)).toEqual(["registry-model"]);
   expect(index.getModelMeta("atomic-chat", "registry-model").context).toBe(4096);
+  expect(router.providers["atomic-chat"]).toBe(index.PROVIDERS["atomic-chat"]);
+  expect(router.getChatFn()).toBe(index.PROVIDERS["atomic-chat"].chat);
+  expect(router.getChatFn()).not.toBe(customChat);
+});
+
+test("settings: canonical custom IDs and built-ins cannot shadow URLs or keys", () => {
+  const prevOpenAIBase = process.env.OPENAI_BASE_URL;
+  const prevOpenAIKey = process.env.OPENAI_API_KEY;
+  delete process.env.OPENAI_BASE_URL;
+  delete process.env.OPENAI_API_KEY;
+  try {
+    fs.writeFileSync(CONFIG_FILE, JSON.stringify({
+      provider: "atomic-chat",
+      model: { "atomic-chat": MODEL },
+      customProviders: {
+        "Atomic-Chat": { name: "Atomic Chat", baseUrl: "http://127.0.0.1:1337", models: [MODEL] },
+        openai: { name: "Shadow", baseUrl: "http://127.0.0.1:9999/v1", models: ["shadow-model"] },
+        broken: { name: "Broken", baseUrl: "not-a-url", models: ["x"] },
+      },
+      baseUrls: { openai: "http://127.0.0.1:7777/v1" },
+    }, null, 2));
+
+    expect(settings.getBaseUrl("atomic-chat")).toBe(BASE);
+    expect(settings.hasApiKey("atomic-chat")).toBe(true);
+    expect(settings.getBaseUrl("openai")).toBe("http://127.0.0.1:7777/v1");
+    expect(settings.hasApiKey("openai")).toBe(false);
+    expect(settings.getBaseUrl("broken")).toBeNull();
+  } finally {
+    if (prevOpenAIBase === undefined) delete process.env.OPENAI_BASE_URL;
+    else process.env.OPENAI_BASE_URL = prevOpenAIBase;
+    if (prevOpenAIKey === undefined) delete process.env.OPENAI_API_KEY;
+    else process.env.OPENAI_API_KEY = prevOpenAIKey;
+  }
 });
 
 test("custom provider sends OpenAI-compatible chat requests to its base URL", async () => {
@@ -162,9 +220,10 @@ test("custom provider sends OpenAI-compatible chat requests to its base URL", as
   const port = typeof address === "object" && address ? address.port : 0;
   try {
     writeConfig({
-      "atomic-chat": { name: "Atomic Chat", baseUrl: "http://127.0.0.1:" + port + "/v1", models: [MODEL] },
+      "atomic-chat": { name: "Atomic Chat", baseUrl: "http://127.0.0.1:" + port, models: [MODEL] },
     });
     index.mergeCustomProviders();
+    expect(settings.getBaseUrl("atomic-chat")).toBe("http://127.0.0.1:" + port + "/v1");
     const res = await index.PROVIDERS["atomic-chat"].chat(
       [{ role: "user", content: "ping" }],
       { model: MODEL, maxTokens: 32, temperature: 0, requestTimeoutMs: 5000 },

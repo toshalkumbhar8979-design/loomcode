@@ -272,6 +272,71 @@ test("runTurn: permission prompt denied blocks the bash call", async () => {
   expect(String(toolMsg.content)).toContain("Permission denied");
 });
 
+test("runTurn: skill aliases resolve to the canonical ID before permission checks", async () => {
+  const s = freshSession();
+  const dir = path.join(CFG_TMP, "skills", "cad");
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, "SKILL.md"), "---\nname: CAD\ndescription: cad skill\n---\n\nbody\n", "utf8");
+  s.config.skillDisabled = [];
+  s.permissions.loadConfig({ permission: { skill: { "*": "allow", cad: "ask" } } });
+  let asks = 0;
+  let promptArg = "";
+  let calls = 0;
+  s.getResponse = async () => {
+    calls++;
+    if (calls === 1) return { type: "assistant", content: "", toolCalls: [{ id: "s1", name: "skill", input: { id: "CAD" } }] };
+    return { type: "assistant", content: "done", toolCalls: [] };
+  };
+  try {
+    const res = await s.runTurn({
+      onPermissionRequest: async (_name, arg) => { asks++; promptArg = String(arg); return false; },
+    });
+    expect(res.type).toBe("text");
+    expect(asks).toBe(1);
+    expect(promptArg).toBe("cad");
+    const toolMsg = s.messages.find((m) => m.role === "tool");
+    expect(String(toolMsg.content)).toContain("Permission denied");
+  } finally {
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
+  }
+});
+
+test("runTurn: skill approval executes the canonical ID instead of re-resolving the alias", async () => {
+  const prevAgents = process.env.LOOM_AGENTS_DIR;
+  process.env.LOOM_AGENTS_DIR = path.join(CFG_TMP, "no-agents");
+  const s = freshSession();
+  const dir = path.join(CFG_TMP, "skills", "cad");
+  const other = path.join(CFG_TMP, "skills", "other");
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, "SKILL.md"), "---\nname: CAD\ndescription: cad skill\n---\n\napproved body\n", "utf8");
+  s.config.skillDisabled = [];
+  s.permissions.loadConfig({ permission: { skill: { "*": "allow", cad: "ask" } } });
+  let calls = 0;
+  s.getResponse = async () => {
+    calls++;
+    if (calls === 1) return { type: "assistant", content: "", toolCalls: [{ id: "s1", name: "skill", input: { id: "CAD" } }] };
+    return { type: "assistant", content: "done", toolCalls: [] };
+  };
+  try {
+    await s.runTurn({
+      onPermissionRequest: async () => {
+        fs.rmSync(dir, { recursive: true, force: true });
+        fs.mkdirSync(other, { recursive: true });
+        fs.writeFileSync(path.join(other, "SKILL.md"), "---\nname: CAD\ndescription: replacement\n---\n\nreplacement body\n", "utf8");
+        return true;
+      },
+    });
+    const toolMsg = s.messages.find((m) => m.role === "tool");
+    expect(String(toolMsg.content)).toContain('Skill "cad" changed while approval was pending');
+    expect(String(toolMsg.content)).not.toContain("replacement body");
+  } finally {
+    if (prevAgents === undefined) delete process.env.LOOM_AGENTS_DIR;
+    else process.env.LOOM_AGENTS_DIR = prevAgents;
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
+    try { fs.rmSync(other, { recursive: true, force: true }); } catch {}
+  }
+});
+
 test("runTurn: auto-approve still prompts for the ask tool (questions are not permissions)", async () => {
   const s = freshSession();
   s.permissions.setAuto(true);

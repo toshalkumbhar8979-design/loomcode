@@ -137,6 +137,47 @@ test("read: large files use a bounded window instead of readFile", async () => {
   }
 });
 
+test("read: large-file offsets beyond the read window still reach the requested lines", async () => {
+  const p = path.join(tmpDir, "large-read-offset.txt");
+  const lines = Array.from({ length: 16000 }, (_, i) => "line-" + (i + 1) + " " + "x".repeat(280));
+  fs.writeFileSync(p, lines.join("\n"), "utf8");
+  expect(fs.statSync(p).size).toBeGreaterThan(4 * 1024 * 1024);
+  const win = await tools.executeTool("read", { filePath: p, offset: 15000, limit: 2 });
+  expect(win.result).toContain("15000: " + lines[14999]);
+  expect(win.result).toContain("15001: " + lines[15000]);
+});
+
+test("read: a long skipped line does not block later offsets", async () => {
+  const p = path.join(tmpDir, "read-long-skip.txt");
+  fs.writeFileSync(p, "x".repeat(5 * 1024 * 1024) + "\ntarget line", "utf8");
+  const win = await tools.executeTool("read", { filePath: p, offset: 2, limit: 1 });
+  expect(win.result).toBe("2: target line");
+});
+
+test("read: selected lines are capped by UTF-8 bytes without splitting characters", async () => {
+  const p = path.join(tmpDir, "read-utf8-line.txt");
+  fs.writeFileSync(p, "😀".repeat(1200000), "utf8");
+  const raw = String(await tools.TOOLS.read.execute({ filePath: p }, null));
+  const notice = "\n[file truncated at 1 lines";
+  const noticeAt = raw.indexOf(notice);
+  expect(noticeAt).toBeGreaterThan(0);
+  const content = raw.slice(0, noticeAt);
+  expect(Buffer.byteLength(content, "utf8")).toBeLessThanOrEqual(4 * 1024 * 1024);
+  const body = content.slice("1: ".length);
+  expect(body.length).toBeGreaterThan(0);
+  expect(Array.from(body).every((ch) => ch === "😀")).toBe(true);
+  expect(raw).toContain(notice);
+});
+
+test("read: a window ending inside a UTF-8 character decodes an empty prefix", async () => {
+  const p = path.join(tmpDir, "read-incomplete-utf8.txt");
+  const cap = 4 * 1024 * 1024;
+  const first = "x".repeat(cap - Buffer.byteLength("1: ") - Buffer.byteLength("2: ") - 4);
+  fs.writeFileSync(p, first + "\n" + "😀".repeat(100), "utf8");
+  const win = await tools.executeTool("read", { filePath: p });
+  expect(String(win.result)).toContain("\n2: \n[file truncated at 2 lines");
+});
+
 test("write: creates parent dirs and writes content", async () => {
   const p = path.join(tmpDir, "deep", "nested", "out.txt");
   const res = await tools.executeTool("write", { filePath: p, content: "hello world" });
@@ -504,6 +545,9 @@ test("skill tool: loads an exact ID, strips frontmatter, and lists supporting fi
   fs.writeFileSync(path.join(skillDir, "SKILL.md"), "---\nname: Demo Skill\ndescription: demo instructions\n---\n\n# Body\nFollow me.\n", "utf8");
   fs.writeFileSync(path.join(skillDir, "references", "guide.md"), "guide\n", "utf8");
   fs.writeFileSync(path.join(skillDir, "scripts", "run.js"), "run\n", "utf8");
+  const hiddenDir = path.join(cfgDir, "skills", "hidden-skill");
+  fs.mkdirSync(hiddenDir, { recursive: true });
+  fs.writeFileSync(path.join(hiddenDir, "SKILL.md"), "---\nname: Hidden Skill\ndescription: hidden\ndisable-model-invocation: true\n---\n\nsecret\n", "utf8");
   process.env.LOOM_CONFIG_DIR = cfgDir;
   process.env.LOOM_AGENTS_DIR = agentsDir;
   try {
@@ -526,6 +570,10 @@ test("skill tool: loads an exact ID, strips frontmatter, and lists supporting fi
 
     const disabled = await tools.executeTool("skill", { id: "demo-skill" }, "build", { parentSession: { config: { skillDisabled: ["demo-skill"] } } });
     expect(disabled.error).toContain("disabled");
+
+    const hidden = await tools.executeTool("skill", { id: "hidden-skill" }, "build", { parentSession: sess });
+    expect(hidden.error).toContain("disable-model-invocation");
+    expect(sess._activeSkill).toEqual(["demo-skill"]);
   } finally {
     if (prevCfg === undefined) delete process.env.LOOM_CONFIG_DIR;
     else process.env.LOOM_CONFIG_DIR = prevCfg;

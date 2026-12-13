@@ -734,42 +734,101 @@ const READ_CHUNK_BYTES = 64 * 1024;
 
 async function readFileWindow(filePath, startLine, maxLines) {
   const lines = [];
-  const decoder = new TextDecoder('utf-8');
+  /** @type {Buffer[]} */
+  let current = [];
+  let currentBytes = 0;
+  let currentTruncated = false;
   let lineNo = 1;
-  let carry = '';
-  let sawNewline = false;
+  let windowBytes = 0;
+  let truncated = false;
   let eof = false;
-  let bytesRead = 0;
+  let position = 0;
+
+  function decodeTruncated(raw) {
+    for (let cut = 0; cut <= 3 && cut <= raw.length; cut++) {
+      try { return new TextDecoder('utf-8', { fatal: true }).decode(raw.subarray(0, raw.length - cut)); } catch {}
+    }
+    return raw.toString('utf8');
+  }
+
+  function finishLine() {
+    if (lineNo >= startLine && lines.length < maxLines) {
+      const prefix = lineNo + ': ';
+      const prefixBytes = Buffer.byteLength(prefix, 'utf8');
+      const available = READ_WINDOW_BYTES - windowBytes - prefixBytes - 1;
+      if (available <= 0) {
+        truncated = true;
+        windowBytes = READ_WINDOW_BYTES;
+      } else {
+        const raw = current.length ? Buffer.concat(current) : Buffer.alloc(0);
+        let text = currentTruncated ? decodeTruncated(raw) : raw.toString('utf8');
+        const maxContent = READ_WINDOW_BYTES - windowBytes - prefixBytes - 1;
+        if (Buffer.byteLength(text, 'utf8') > maxContent) {
+          text = decodeTruncated(Buffer.from(text, 'utf8').subarray(0, Math.max(0, maxContent)));
+          truncated = true;
+        }
+        lines.push(prefix + text);
+        windowBytes += Buffer.byteLength(prefix + text, 'utf8') + 1;
+        if (currentTruncated) {
+          truncated = true;
+          windowBytes = READ_WINDOW_BYTES;
+        } else if (windowBytes >= READ_WINDOW_BYTES) {
+          truncated = true;
+        }
+      }
+    } else if (lineNo >= startLine) {
+      truncated = true;
+    }
+    current = [];
+    currentBytes = 0;
+    currentTruncated = false;
+    lineNo++;
+  }
+
+  function consume(segment) {
+    if (!segment.length || lineNo < startLine || lines.length >= maxLines || windowBytes >= READ_WINDOW_BYTES) return;
+    const prefixBytes = Buffer.byteLength(lineNo + ': ', 'utf8');
+    const remaining = READ_WINDOW_BYTES - windowBytes - prefixBytes - 1 - currentBytes;
+    if (remaining <= 0) {
+      currentTruncated = true;
+      truncated = true;
+      return;
+    }
+    const take = Math.min(segment.length, remaining);
+    if (take > 0) current.push(Buffer.from(segment.subarray(0, take)));
+    currentBytes += take;
+    if (take < segment.length) {
+      currentTruncated = true;
+      truncated = true;
+    }
+  }
+
   const fh = await fs.open(filePath, 'r');
   try {
     const buf = Buffer.allocUnsafe(READ_CHUNK_BYTES);
-    while (!eof && lines.length < maxLines && bytesRead < READ_WINDOW_BYTES) {
-      const want = Math.min(buf.length, READ_WINDOW_BYTES - bytesRead);
-      const res = await fh.read(buf, 0, want, bytesRead);
+    while (!eof && lines.length < maxLines && windowBytes < READ_WINDOW_BYTES) {
+      const res = await fh.read(buf, 0, buf.length, position);
       if (!res.bytesRead) { eof = true; break; }
-      bytesRead += res.bytesRead;
-      const text = carry + decoder.decode(buf.subarray(0, res.bytesRead), { stream: true });
-      const parts = text.split('\n');
-      carry = parts.pop() ?? '';
-      for (const line of parts) {
-        sawNewline = true;
-        if (lineNo >= startLine) {
-          lines.push(lineNo + ': ' + line);
-          if (lines.length >= maxLines) break;
-        }
-        lineNo++;
+      position += res.bytesRead;
+      let offset = 0;
+      while (offset < res.bytesRead) {
+        if (lines.length >= maxLines || windowBytes >= READ_WINDOW_BYTES) break;
+        const nl = buf.indexOf(10, offset);
+        const end = nl === -1 || nl >= res.bytesRead ? res.bytesRead : nl;
+        consume(buf.subarray(offset, end));
+        if (end === res.bytesRead) { offset = end; break; }
+        finishLine();
+        offset = end + 1;
       }
+      if (currentTruncated) finishLine();
     }
-    if (eof) {
-      carry += decoder.decode();
-      if ((carry || sawNewline || bytesRead === 0) && lineNo >= startLine && lines.length < maxLines) {
-        lines.push(lineNo + ': ' + carry);
-      }
+    if (eof && lineNo >= startLine && lines.length < maxLines && windowBytes < READ_WINDOW_BYTES) {
+      finishLine();
     }
   } finally {
     await fh.close();
   }
-  return { lines, truncated: !eof };
+  return { lines, truncated: truncated || !eof };
 }
 
 /**
@@ -1670,19 +1729,19 @@ const TOOLS = {
       const requested = String(params.id ?? params.name ?? params.skill ?? '').trim();
       if (!requested) return { error: 'skill needs an installed skill ID.' };
       const session = ctx && ctx.parentSession;
-      const { listSkills } = require('../skills/skills-manager');
+      const { listSkills, resolveSkill } = require('../skills/skills-manager');
       const skills = listSkills();
       const lower = requested.toLowerCase();
-      const match = skills.find((s) => s.id === requested)
-        || skills.find((s) => s.name === requested)
-        || skills.find((s) => s.id.toLowerCase() === lower || String(s.name || '').toLowerCase() === lower)
-        || skills.find((s) => path.basename(s.dir) === requested);
+      const match = resolveSkill(requested, skills);
       if (!match) {
         const suggestions = skills
           .filter((s) => s.id.toLowerCase().includes(lower) || lower.includes(s.id.toLowerCase()) || String(s.name || '').toLowerCase().includes(lower))
           .slice(0, 5)
           .map((s) => s.id);
         return { error: 'Unknown skill "' + requested + '".' + (suggestions.length ? ' Did you mean: ' + suggestions.join(', ') + '?' : '') + ' Use the exact skill ID from the Skills list.' };
+      }
+      if (match.disableModelInvocation) {
+        return { error: 'Skill "' + match.id + '" cannot be invoked by the model (disable-model-invocation).' };
       }
       const disabled = new Set((session && session.config && session.config.skillDisabled) || []);
       if (disabled.has(match.id) || disabled.has(match.name) || disabled.has(path.basename(match.dir))) {

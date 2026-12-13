@@ -152,6 +152,29 @@ function resolveApiKey(provider) {
   return key;
 }
 
+/**
+ * Resolve an accepted custom-provider definition. IDs use the same canonical
+ * lowercase form as normalizeCustomProviders(), and built-in IDs are never
+ * eligible to be shadowed by custom definitions.
+ * @param {string} provider
+ * @param {any=} config
+ * @returns {{ baseUrl: string }|null}
+ */
+function customProviderConfig(provider, config) {
+  const id = String(provider || '').trim().toLowerCase();
+  if (!id) return null;
+  let builtins = Object.keys(DEFAULTS.baseUrls || {});
+  try {
+    const providers = require('../providers');
+    if (Array.isArray(providers.BUILTIN_PROVIDERS)) builtins = providers.BUILTIN_PROVIDERS;
+  } catch {}
+  if (builtins.includes(id)) return null;
+  const { normalizeCustomProviders } = require('../providers/custom');
+  const defs = normalizeCustomProviders((config || loadConfig()).customProviders || {});
+  const def = defs[id];
+  return def ? { baseUrl: def.baseUrl } : null;
+}
+
 function getBaseUrl(provider) {
   const envMap = {
     anthropic: ['ANTHROPIC_BASE_URL'],
@@ -166,7 +189,7 @@ function getBaseUrl(provider) {
     if (process.env[env]) return process.env[env];
   }
   const cfg = loadConfig();
-  return cfg.customProviders?.[provider]?.baseUrl
+  return customProviderConfig(provider, cfg)?.baseUrl
     || cfg.baseUrls?.[provider]
     || cfg.customEndpoints?.[provider]
     || DEFAULTS.baseUrls?.[provider]
@@ -175,10 +198,19 @@ function getBaseUrl(provider) {
 
 function setBaseUrl(provider, url) {
   const config = loadConfig();
-  const custom = config.customProviders?.[provider];
-  if (custom) {
-    custom.baseUrl = url;
-    if (config.baseUrls) delete config.baseUrls[provider];
+  const id = String(provider || '').trim().toLowerCase();
+  let customKey = null;
+  if (customProviderConfig(provider, config)) {
+    for (const key of Object.keys(config.customProviders || {})) {
+      if (String(key).trim().toLowerCase() === id) customKey = key;
+    }
+  }
+  if (customKey) {
+    config.customProviders[customKey].baseUrl = url;
+    if (config.baseUrls) {
+      delete config.baseUrls[customKey];
+      delete config.baseUrls[id];
+    }
   } else {
     config.baseUrls = config.baseUrls || {};
     config.baseUrls[provider] = url;
@@ -206,7 +238,7 @@ function hasApiKey(provider) {
   if (provider === 'local') return true;
   const { envNamesFor } = require('../providers/registry');
   const cfg = loadConfig();
-  if (cfg.customProviders?.[provider]) return true;
+  if (customProviderConfig(provider, cfg)) return true;
   if (cfg.apiKeys?.[provider]) return true;
   try {
     if (require('../auth').hasAuth(provider)) return true;

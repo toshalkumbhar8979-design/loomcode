@@ -78,7 +78,21 @@ let projectRootCache = null;
 
 function projectRoot() {
   const start = resolveDir(process.cwd());
-  if (projectRootCache && projectRootCache.cwd === start) return projectRootCache.root;
+  if (projectRootCache && projectRootCache.cwd === start) {
+    const root = projectRootCache.root;
+    let cur = start;
+    while (cur !== root) {
+      if (fs.existsSync(path.join(cur, '.git'))) {
+        projectRootCache = { cwd: start, root: cur };
+        return cur;
+      }
+      const parent = path.dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+    if (fs.existsSync(path.join(root, '.git'))) return root;
+    projectRootCache = null;
+  }
   let cur = start;
   for (;;) {
     if (fs.existsSync(path.join(cur, '.git'))) {

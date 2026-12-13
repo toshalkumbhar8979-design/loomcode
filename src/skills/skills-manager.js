@@ -96,7 +96,7 @@ function parseFrontmatter(text) {
   const blockMatch = src.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
   const block = blockMatch ? blockMatch[1] : '';
   const scalar = (key) => {
-    const m = block.match(new RegExp('^' + key + ':\\s*(.*)$', 'm'));
+    const m = block.match(new RegExp('^' + key + ':[ \\t]*(.*)$', 'm'));
     return m ? unquoteYaml(m[1]).trim() : '';
   };
   let description = scalar('description');
@@ -119,7 +119,10 @@ function parseFrontmatter(text) {
 
 function addDiscoveredSkill(out, file, id, source) {
   let raw = '';
-  try { raw = fs.readFileSync(file, 'utf8').slice(0, 8192); } catch { return; }
+  try {
+    if (fs.lstatSync(file).isSymbolicLink()) return;
+    raw = fs.readFileSync(file, 'utf8').slice(0, 8192);
+  } catch { return; }
   const meta = parseFrontmatter(raw);
   out.push({
     id,
@@ -162,6 +165,25 @@ function listSkills() {
   const byId = new Map();
   for (const skill of found) byId.set(skill.id, skill);
   return Array.from(byId.values());
+}
+
+/**
+ * Resolve an exact ID, display name, case-insensitive name, or directory name
+ * to one discovered skill.
+ * @param {string} name
+ * @param {Array<any>=} skills
+ * @returns {any}
+ */
+function resolveSkill(name, skills) {
+  const requested = String(name || '').trim();
+  if (!requested) return null;
+  const list = Array.isArray(skills) ? skills : listSkills();
+  const lower = requested.toLowerCase();
+  return list.find((s) => s.id === requested)
+    || list.find((s) => s.name === requested)
+    || list.find((s) => s.id.toLowerCase() === lower || String(s.name || '').toLowerCase() === lower)
+    || list.find((s) => path.basename(s.dir) === requested)
+    || null;
 }
 
 function isInstalled(name) {
@@ -287,6 +309,7 @@ function removeSkill(name) {
 
 module.exports = {
   listSkills,
+  resolveSkill,
   isInstalled,
   installSkill,
   installFrom,

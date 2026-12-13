@@ -747,6 +747,39 @@ export function App(props: { initialPrompt?: string; resumeSession?: string; aut
     sessionSaveTimer = setTimeout(() => { sessionSaveTimer = null; pumpSessionSave(); }, delay);
   }
 
+  async function settleSessionSave() {
+    if (sessionSaveTimer) { clearTimeout(sessionSaveTimer); sessionSaveTimer = null; }
+    sessionSaveQueued = false;
+    if (sessionSaveInFlight) { try { await sessionSaveInFlight; } catch {} }
+    if (sessionSaveTimer) { clearTimeout(sessionSaveTimer); sessionSaveTimer = null; }
+    sessionSaveQueued = false;
+  }
+
+  async function forkSession() {
+    if (thinking()) { showToast("Wait for the current turn to finish before forking", "error"); return; }
+    try {
+      await settleSessionSave();
+      if (thinking()) { showToast("Wait for the current turn to finish before forking", "error"); return; }
+      const src = syncSessionForSave();
+      if (!src.messages?.some((m: any) => m.role === "user" || m.role === "assistant")) {
+        showToast("Nothing to fork yet", "info");
+        return;
+      }
+      saveSession(src);
+      const saved = saveSession({
+        messages: src.messages.map((m: any) => ({ ...m })),
+        config: src.config,
+      });
+      getSession().conversationId = saved.id;
+      refreshProviderState();
+      appendMessage({ role: "system", content: "Forked session: " + saved.id + ". The original is still saved." });
+      showToast("Forked to " + saved.id, "ok");
+    } catch (e: any) {
+      scheduleSessionSave(true, 0);
+      showToast("Fork failed: " + String(e?.message || e), "error");
+    }
+  }
+
   function compactionMessage(r: any) {
     const method = String(r?.method || "summary");
     const removed = Number(r?.removed || 0);
@@ -1494,25 +1527,7 @@ export function App(props: { initialPrompt?: string; resumeSession?: string; aut
         return;
       }
       case "fork": {
-        if (thinking()) { showToast("Wait for the current turn to finish before forking", "error"); return; }
-        const src = syncSessionForSave();
-        if (!src.messages?.some((m: any) => m.role === "user" || m.role === "assistant")) {
-          showToast("Nothing to fork yet", "info");
-          return;
-        }
-        try {
-          saveSession(src);
-          const saved = saveSession({
-            messages: src.messages.map((m: any) => ({ ...m })),
-            config: src.config,
-          });
-          sess.conversationId = saved.id;
-          refreshProviderState();
-          appendMessage({ role: "system", content: "Forked session: " + saved.id + ". The original is still saved." });
-          showToast("Forked to " + saved.id, "ok");
-        } catch (e: any) {
-          showToast("Fork failed: " + String(e?.message || e), "error");
-        }
+        void forkSession();
         return;
       }
       case "sessions": {

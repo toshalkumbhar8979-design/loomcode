@@ -120,6 +120,7 @@ test("listSkills: recursive SKILL.md discovery, flat .md files, and frontmatter 
       "quiet/SKILL.md": "---\nname: quiet\ndescription: quiet skill\ndisable-model-invocation: true\n---\n\nbody\n",
       "auto/SKILL.md": "---\nname: auto\ndescription: auto skill\nmetadata:\n  opencode/autoinvoke: false\n---\n\nbody\n",
       "bom/SKILL.md": "\uFEFF---\nname: BOM Skill\ndescription: byte order mark\n---\n\nbody\n",
+      "empty-name/SKILL.md": "name:\ndescription: not the name\n\nbody\n",
       ".hidden/SKILL.md": "name: hidden\ndescription: hidden skill\n\nbody\n",
       "node_modules/pkg/SKILL.md": "name: pkg\ndescription: dependency skill\n\nbody\n",
     });
@@ -144,8 +145,28 @@ test("listSkills: recursive SKILL.md discovery, flat .md files, and frontmatter 
     expect(list.find((s) => s.id === "quiet").disableModelInvocation).toBe(true);
     expect(list.find((s) => s.id === "auto").disableModelInvocation).toBe(true);
     expect(list.find((s) => s.id === "bom").name).toBe("BOM Skill");
+    expect(list.find((s) => s.id === "empty-name").name).toBe("empty-name");
     expect(list.some((s) => s.id === "hidden")).toBe(false);
     expect(list.some((s) => s.id === "pkg")).toBe(false);
+  } finally {
+    if (prev === undefined) delete process.env.LOOM_AGENTS_DIR; else process.env.LOOM_AGENTS_DIR = prev;
+    try { fs.rmSync(agentsDir, { recursive: true, force: true }); } catch {}
+  }
+});
+
+test("listSkills: ignores a symlinked SKILL.md instead of reading its target", () => {
+  const agentsDir = fs.mkdtempSync(path.join(os.tmpdir(), "loom-agents-"));
+  const prev = process.env.LOOM_AGENTS_DIR;
+  process.env.LOOM_AGENTS_DIR = agentsDir;
+  const root = path.join(agentsDir, ".agents", "skills");
+  const target = path.join(cfgDir, "outside.md");
+  const linked = path.join(root, "linked");
+  fs.mkdirSync(linked, { recursive: true });
+  fs.writeFileSync(target, "---\nname: leaked\ndescription: outside target\n---\n\nsecret\n", "utf8");
+  try {
+    try { fs.symlinkSync(target, path.join(linked, "SKILL.md"), "file"); } catch { return; }
+    const list = manager.listSkills();
+    expect(list.some((s) => s.id === "linked")).toBe(false);
   } finally {
     if (prev === undefined) delete process.env.LOOM_AGENTS_DIR; else process.env.LOOM_AGENTS_DIR = prev;
     try { fs.rmSync(agentsDir, { recursive: true, force: true }); } catch {}

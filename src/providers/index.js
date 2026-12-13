@@ -136,7 +136,9 @@ function mergeCustomProviders() {
     const registry = loadRegistry();
     const original = registry && registry[id];
     if (original && original.models.length) {
-      PROVIDERS[id] = makeDynamicProvider(original);
+      const restored = makeDynamicProvider(original);
+      if (PROVIDERS[id]) Object.assign(PROVIDERS[id], restored);
+      else PROVIDERS[id] = restored;
       PROVIDER_LABELS[id] = original.name;
     } else {
       delete PROVIDERS[id];
@@ -150,11 +152,9 @@ function mergeCustomProviders() {
     if (!CUSTOM_PROVIDER_IDS.has(id) && BUILTIN_PROVIDERS.includes(id)) continue;
     const exists = CUSTOM_PROVIDER_IDS.has(id);
     const provider = createCustomProvider(id, def);
-    if (exists) Object.assign(PROVIDERS[id], provider);
-    else {
-      PROVIDERS[id] = provider;
-      added++;
-    }
+    if (PROVIDERS[id]) Object.assign(PROVIDERS[id], provider);
+    else PROVIDERS[id] = provider;
+    if (!exists) added++;
     PROVIDER_LABELS[id] = def.name;
     CUSTOM_PROVIDER_IDS.add(id);
     if (!PROVIDER_ORDER.includes(id)) PROVIDER_ORDER.push(id);

@@ -245,6 +245,33 @@ test("listSessions: scopes to the current project and latestSession picks it", (
   }
 });
 
+test("project root cache picks up new Git markers and falls back when they disappear", () => {
+  const original = process.cwd();
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "loom-root-cache-"));
+  const outer = path.join(root, "outer");
+  const nested = path.join(outer, "nested");
+  fs.mkdirSync(path.join(root, ".git"), { recursive: true });
+  fs.mkdirSync(path.join(outer, ".git"), { recursive: true });
+  fs.mkdirSync(nested, { recursive: true });
+  const saveDir = (id) => {
+    const saved = store.saveSession(fakeSession({ conversationId: id }));
+    return JSON.parse(fs.readFileSync(saved.file, "utf8")).directory;
+  };
+  try {
+    process.chdir(nested);
+    expect(saveDir("root-cache-1")).toBe(fs.realpathSync(outer));
+    fs.mkdirSync(path.join(nested, ".git"));
+    expect(saveDir("root-cache-2")).toBe(fs.realpathSync(nested));
+    fs.rmSync(path.join(nested, ".git"), { recursive: true, force: true });
+    expect(saveDir("root-cache-3")).toBe(fs.realpathSync(outer));
+    fs.rmSync(path.join(outer, ".git"), { recursive: true, force: true });
+    expect(saveDir("root-cache-4")).toBe(fs.realpathSync(root));
+  } finally {
+    process.chdir(original);
+    try { fs.rmSync(root, { recursive: true, force: true }); } catch {}
+  }
+});
+
 test("saveSessionAsync: live save appends only the new messages", async () => {
   const first = fakeSession();
   const saved = await store.saveSessionAsync(first, { append: true });
