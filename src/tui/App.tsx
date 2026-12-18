@@ -53,8 +53,9 @@ import { Toasts } from "./overlays/Toasts.tsx";
 import { Deck } from "./overlays/Deck.tsx";
 import {
   ProviderPicker, SelectModal, InputModal, SettingsModal,
-  openModelPicker, openKeyModal, openBaseUrlEditor,
+  openModelPicker, openKeyModal, openBaseUrlEditor, openEffortPicker, effortLevelLabel,
 } from "./overlays/Pickers.tsx";
+import { getEffortLevels, resolveEffort, isEffortLevel } from "../providers/effort.js";
 import {
   McpModal, ConnectorsModal, SandboxModal, GraphModal, openGraphModal,
   SubagentPanel, SubagentDetailPanel,
@@ -67,6 +68,7 @@ import { loadConfig, saveConfig, hasApiKey } from "../config/settings.js";
 import { loadAgents, resolveAgent } from "../core/agents.js";
 import { snapshotBefore, snapshotAfter, snapshotBashBefore, diffBashAfter, discardBashSnapshot, clearFileDiffs } from "../core/file-diffs.js";
 import { createRestorePointAsync, listRestorePoints, restoreTo } from "../core/restore.js";
+import { createCheckpoint, createCheckpointAsync, listCheckpoints, rewindCheckpoint } from "../core/checkpoints.js";
 import { TranscriptUndo } from "../core/transcript-undo.js";
 import { PROVIDERS, PROVIDER_ORDER, PROVIDER_LABELS, isCustomProvider } from "../providers/index.js";
 import * as plugin from "../core/plugin-cmd.js";
@@ -321,16 +323,30 @@ export function App(props: { initialPrompt?: string; resumeSession?: string; aut
     const preUi = messages().slice();
     const preSess = getSession().messages.slice();
     const preTodos = (getSession().todos || []).slice();
+    const preConversationId = getSession().conversationId || null;
     const preStep = _undo.push({ ui: preUi, session: preSess, todos: preTodos }, raw);
 
     if (!shown) appendMessage({ role: "user", content: raw, attachments: atts });
     setTimeout(async () => {
+      let rp: any = null;
       try {
-        const rp = await createRestorePointAsync(raw);
+        rp = await createRestorePointAsync(raw);
         if (rp && rp.id) {
           _lastRestoreId = rp.id;
           if (preStep) preStep.restoreId = rp.id;
         }
+      } catch {}
+      try {
+        await createCheckpointAsync({
+          label: raw,
+          cwd: process.cwd(),
+          restoreId: rp && rp.id ? rp.id : null,
+          skipRestore: !!(rp && rp.id),
+          conversationId: preConversationId,
+          messages: preSess,
+          todos: preTodos,
+          ui: preUi,
+        });
       } catch {}
     }, 0);
     setThinking(true); setThinkStart(Date.now());
@@ -851,6 +867,46 @@ export function App(props: { initialPrompt?: string; resumeSession?: string; aut
     refreshUsage();
   }
 
+  function checkpointUi(cp: any): any[] {
+    if (Array.isArray(cp?.ui)) return cp.ui.slice();
+    return (Array.isArray(cp?.messages) ? cp.messages : [])
+      .filter((m: any) => m && (m.role === "user" || m.role === "assistant"))
+      .map((m: any) => ({ role: m.role, content: m.content }));
+  }
+
+  function applyRewind(ref: string) {
+    const sessNow = getSession();
+    _undo.push({
+      ui: messages().slice(),
+      session: sessNow.messages.slice(),
+      todos: (sessNow.todos || []).slice(),
+      restoreId: _lastRestoreId || undefined,
+    }, "before rewind");
+    const res = rewindCheckpoint(ref, { cwd: process.cwd() });
+    const cp: any = res.checkpoint;
+    if (!res.ok) {
+      showToast("Rewind failed: " + res.error, "error", 5000);
+      appendMessage({ role: "system", content: "Rewind failed: " + res.error });
+      return;
+    }
+    setMessages(checkpointUi(cp));
+    const sess = getSession();
+    sess.messages = (Array.isArray(cp.messages) ? cp.messages : []).slice();
+    sess.todos = (Array.isArray(cp.todos) ? cp.todos : []).slice();
+    if (cp.conversationId) sess.conversationId = cp.conversationId;
+    if (cp.restoreId) _lastRestoreId = cp.restoreId;
+    recomputeTodos();
+    invalidateFilesCache();
+    clearFileDiffs();
+    scheduleSessionSave(false, 0);
+    refreshUsage();
+    let line = "Rewound to checkpoint " + cp.id + " (" + (cp.label || "no label") + ")";
+    if (res.restore) line += " — restored " + res.restore.restored.length + " files" + (res.restore.deleted.length ? ", removed " + res.restore.deleted.length : "");
+    line += "; " + sess.messages.length + " messages restored.";
+    appendMessage({ role: "system", content: line });
+    showToast("Rewound — files and conversation restored", "ok");
+  }
+
   function processSlash(raw: string) {
     const parts = plugin.tokenizeCli(raw.slice(1));
     if (!parts.length) return;
@@ -888,6 +944,32 @@ export function App(props: { initialPrompt?: string; resumeSession?: string; aut
         const target = args.join(" ").trim();
         appendMessage({ role: "user", content: raw });
         runPrompt(buildReviewPrompt(target), true, "reviewer");
+        return;
+      }
+      case "github": {
+        const gh = require("../core/github-workflows.js");
+        if (!args.length || args[0] === "help" || args[0] === "--help" || args[0] === "-h") {
+          appendMessage({ role: "system", content: gh.githubHelp() });
+          return;
+        }
+        if (thinking()) { showToast("Wait for the current turn to finish before starting a GitHub workflow", "error"); return; }
+        showToast("Preparing GitHub workflow…", "info", 2500);
+        setTimeout(() => {
+          try {
+            const wf = gh.runGithubWorkflow(args, { cwd: process.cwd(), prepareBranch: args[0].toLowerCase() === "issue" });
+            if (!wf.ok) {
+              showToast("GitHub workflow failed: " + String(wf.error || "").slice(0, 100), "error", 5000);
+              appendMessage({ role: "system", content: "GitHub workflow failed: " + wf.error });
+              return;
+            }
+            if (wf.branch) appendMessage({ role: "system", content: "GitHub workflow: " + wf.title + "\nBranch: " + wf.branch });
+            appendMessage({ role: "user", content: raw });
+            runPrompt(wf.prompt || "", true, wf.agent);
+          } catch (e: any) {
+            showToast("GitHub workflow failed: " + String(e?.message || e).slice(0, 100), "error", 5000);
+            appendMessage({ role: "system", content: "GitHub workflow failed: " + String(e?.message || e) });
+          }
+        }, 0);
         return;
       }
       case "security": {
@@ -971,6 +1053,32 @@ export function App(props: { initialPrompt?: string; resumeSession?: string; aut
         showToast("Thinking: " + lvl, "ok");
         return;
       }
+      case "effort": {
+        const active = sess.provider?.active?.name || cfg.provider || "";
+        const model = sess.config?.model?.[active] || cfg.model?.[active] || "";
+        if (!getEffortLevels(active, model).length) {
+          showToast("Effort is not supported for this model", "error");
+          return;
+        }
+        if (!args.length) { openEffortPicker(active, model); return; }
+        const raw = String(args[0] || "").trim().toLowerCase();
+        const lvl = raw === "extra-high" || raw === "extra_high" ? "xhigh" : raw;
+        if (!isEffortLevel(lvl)) {
+          showToast("Usage: /effort default|low|medium|high|xhigh|max|ultra", "error");
+          return;
+        }
+        const c = loadConfig();
+        c.effortLevel = lvl;
+        saveConfig(c);
+        sess.refresh();
+        refreshProviderState();
+        const r = resolveEffort(active, model, lvl);
+        showToast(
+          "Effort: " + effortLevelLabel(lvl) + (r.requested !== r.effective ? " (effective: " + effortLevelLabel(r.effective) + ")" : ""),
+          "ok",
+        );
+        return;
+      }
       case "approve": {
         if (inputMode() !== "plan") { showToast("/approve only applies in Plan mode", "error"); return; }
         let plan = "";
@@ -1001,17 +1109,84 @@ export function App(props: { initialPrompt?: string; resumeSession?: string; aut
           : "No background tasks. Start one: ask the agent to run bash with background:true." });
         return;
       }
+      case "index": {
+        appendMessage({ role: "system", content: plugin.indexCmd(args) });
+        return;
+      }
+      case "lsp": {
+        Promise.resolve(plugin.lspCmd(args)).then((out: any) => {
+          appendMessage({ role: "system", content: String(out || "") });
+          if (args[0] === "rename" && !args.includes("--dry-run")) invalidateFilesCache();
+        }).catch((e: any) => {
+          appendMessage({ role: "system", content: "LSP command failed: " + String(e?.message || e) });
+        });
+        return;
+      }
+      case "checkpoint": {
+        const label = args.join(" ").trim() || "manual checkpoint";
+        const sessCp = getSession();
+        const pre = {
+          label,
+          cwd: process.cwd(),
+          conversationId: sessCp.conversationId || null,
+          messages: sessCp.messages || [],
+          todos: sessCp.todos || [],
+          ui: messages().slice(),
+        };
+        try {
+          const cp = createCheckpoint(pre);
+          appendMessage({ role: "system", content: "Checkpoint saved: " + cp.id + " — " + label + (cp.restoreId ? "" : " (conversation only)") });
+        } catch (e: any) {
+          showToast("Checkpoint failed: " + String(e?.message || e), "error");
+        }
+        return;
+      }
+      case "checkpoints": {
+        const list = listCheckpoints(process.cwd());
+        if (!list.length) {
+          appendMessage({ role: "system", content: "No checkpoints yet. One is saved automatically before every prompt; /checkpoint adds one manually." });
+          return;
+        }
+        const lines = list.map((cp: any, i: number) => {
+          const when = new Date(cp.at).toLocaleString();
+          const kind = cp.restoreId ? "files+chat" : "chat";
+          return "  " + (i + 1) + ". " + cp.id + "  " + when + "  [" + kind + "]  " + (cp.label || "(no label)");
+        });
+        appendMessage({ role: "system", content: "Checkpoints (newest first):\n" + lines.join("\n") + "\nUse /rewind <number|id|last> to restore files and conversation." });
+        return;
+      }
       case "rewind": {
-        const rp = require("../core/restore.js");
+        if (args.length) {
+          applyRewind(args[0]);
+          return;
+        }
+        let cps: any[] = [];
+        try { cps = listCheckpoints(process.cwd()) || []; } catch {}
+        if (cps.length) {
+          openModal({
+            type: "select", title: "Rewind files + conversation", searchable: false,
+            options: cps.slice(0, 12).map((p: any) => ({
+              label: p.label || p.id,
+              sub: new Date(p.at).toLocaleString() + " — " + (p.messages || []).length + " msgs" + (p.restoreId ? " + files" : ""),
+              value: p.id,
+            })),
+            onPick(id: string) {
+              closeModal();
+              applyRewind(id);
+            },
+          });
+          return;
+        }
         let pts: any[] = [];
-        try { pts = rp.listRestorePoints() || []; } catch {}
-        if (!pts.length) { showToast("No restore points yet", "error"); return; }
+        try { pts = listRestorePoints() || []; } catch {}
+        if (!pts.length) { showToast("No checkpoints or restore points yet", "error"); return; }
         openModal({
           type: "select", title: "Rewind files to restore point", searchable: false,
-          options: pts.slice(0, 12).map((p: any) => ({ label: p.label || p.id, sub: new Date(p.createdAt || Date.now()).toLocaleString(), value: p.id })),
+          options: pts.slice(0, 12).map((p: any) => ({ label: p.label || p.id, sub: new Date(p.at || Date.now()).toLocaleString(), value: p.id })),
           onPick(id: string) {
             closeModal();
-            const r = rp.restoreTo(id);
+            const r = restoreTo(id);
+            if (r && r.ok) { invalidateFilesCache(); clearFileDiffs(); }
             showToast(r && r.ok ? "Files rewound to " + id : "Restore failed", r && r.ok ? "ok" : "error");
           },
         });
@@ -1174,26 +1349,98 @@ export function App(props: { initialPrompt?: string; resumeSession?: string; aut
       }
       case "graph": openGraphModal(); return;
       case "permissions": {
-        if (args[0] === "auto") {
-          const next = !sess.permissions.auto;
-          sess.permissions.setAuto(next);
+        const sub = String(args[0] || "").toLowerCase();
+        const { profilesText } = require("../core/permissions.js");
+        const perms = sess.permissions;
+        if (sub === "auto") {
+          const next = !perms.auto;
+          perms.setAuto(next);
           setSessionAuto(next);
           showToast("Auto-approve permissions: " + (next ? "ON" : "OFF") + (next ? " (asks are auto-approved, denies still block)" : ""), next ? "ok" : "info");
           return;
         }
-        const rules = sess.permissions.sessionRules;
-        if (args[0] === "reset") {
-          for (const rk of Array.from(rules.keys())) sess.permissions.clearRule(rk as string);
+        if (sub === "reset") {
+          const rules = perms.sessionRules;
+          for (const rk of Array.from(rules.keys())) perms.clearRule(rk as string);
           showToast("Permission rules cleared.", "ok");
           return;
         }
+        if (sub === "profile") {
+          const name = args[1];
+          if (!name) {
+            appendMessage({ role: "system", content: profilesText(perms.getProfile()) });
+            return;
+          }
+          const res = sess.setPermissionProfile(name);
+          if (!res.ok) { showToast(String(res.error || "Unknown permission profile"), "error"); return; }
+          const line = res.changed
+            ? "Permission profile: " + res.previous + " -> " + res.profile
+            : "Permission profile: " + res.profile + " (unchanged)";
+          appendMessage({ role: "system", content: line + (res.persisted ? "" : "\nWarning: could not save permissionProfile to config; active for this session.") });
+          showToast("Permission profile: " + res.profile, "ok");
+          return;
+        }
+        if (sub && sub !== "status" && sub !== "help") {
+          showToast("Usage: /permissions [status | profile <name> | auto | reset]", "error");
+          return;
+        }
+        const rules = perms.sessionRules;
         const lines: string[] = [];
         rules.forEach((v: string, k: string) => {
           const i = k.indexOf("|");
-          lines.push("  " + (i > 0 ? "[" + k.slice(0, i) + "] " + k.slice(i + 1) : "legacy " + k) + "  →  " + v);
+          lines.push("  " + (i > 0 ? "[" + k.slice(0, i) + "] " + k.slice(i + 1) : "legacy " + k) + "  ->  " + v);
         });
         if (!lines.length) lines.push("  (no saved rules)");
-        appendMessage({ role: "system", content: "Saved permission rules (set via \"Always allow\" / \"Always deny\" in the popup):\n" + lines.join("\n") + "\nUse /permissions reset to clear." });
+        appendMessage({ role: "system", content:
+          "Permission profile: " + perms.getProfile() + "\n" +
+          "Auto-approve: " + (perms.auto ? "ON" : "OFF") + "\n" +
+          "Audit log: " + (sess.auditEnabled() ? "ON" : "OFF") + "\n\n" +
+          profilesText(perms.getProfile()) + "\n\n" +
+          "Saved permission rules (set via \"Always allow\" / \"Always deny\" in the popup):\n" + lines.join("\n") + "\n" +
+          "Use /permissions profile <name>, /permissions auto, or /permissions reset." });
+        return;
+      }
+      case "audit": {
+        const audit = require("../core/audit-log.js");
+        const cwd = sess.cwd || process.cwd();
+        const sub = String(args[0] || "").toLowerCase();
+        const help = () => audit.auditHelp(sess.auditEnabled(), audit.auditFile({ cwd }));
+        if (!sub || sub === "status" || sub === "help") {
+          appendMessage({ role: "system", content: help() });
+          if (sub !== "help") {
+            const recent = audit.readAudit({ cwd, limit: 10 });
+            if (recent.length) appendMessage({ role: "system", content: "Recent audit entries:\n" + audit.formatAudit(recent) });
+          }
+          return;
+        }
+        if (sub === "tail") {
+          const rawN = args[1] === undefined ? 20 : parseInt(args[1], 10);
+          if (!Number.isFinite(rawN) || rawN <= 0) { showToast("Usage: /audit tail [n] (default 20, max 200)", "error"); return; }
+          const n = Math.min(rawN, 200);
+          const entries = audit.readAudit({ cwd, limit: n });
+          appendMessage({ role: "system", content: entries.length ? audit.formatAudit(entries) : "No audit entries yet." });
+          return;
+        }
+        if (sub === "on" || sub === "off") {
+          const res = sess.setAuditEnabled(sub === "on");
+          appendMessage({ role: "system", content: "Audit logging: " + (res.enabled ? "ON" : "OFF") + (res.persisted ? "" : "\nWarning: could not save auditLog to config; active for this session.") });
+          showToast("Audit logging: " + (res.enabled ? "ON" : "OFF"), "ok");
+          return;
+        }
+        if (sub === "clear") {
+          const res = audit.clearAudit({ cwd });
+          appendMessage({ role: "system", content: res.cleared ? "Audit log cleared: " + res.file : "No audit log to clear." });
+          showToast(res.cleared ? "Audit log cleared" : "No audit log to clear", res.cleared ? "ok" : "info");
+          return;
+        }
+        if (sub === "export") {
+          const res = audit.exportAudit({ cwd, out: args[1] });
+          if (res.error) { showToast("Audit export failed: " + res.error, "error"); appendMessage({ role: "system", content: "Audit export failed: " + res.error }); return; }
+          appendMessage({ role: "system", content: "Exported " + res.exported + " audit entr" + (res.exported === 1 ? "y" : "ies") + " to " + res.file });
+          showToast("Audit log exported", "ok");
+          return;
+        }
+        showToast("Usage: /audit [status | tail [n] | on | off | clear | export [path]]", "error");
         return;
       }
       case "budget": {

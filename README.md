@@ -20,12 +20,21 @@ An AI-powered coding agent for the terminal with multi-provider support and a fu
 
 - Full OpenTUI interface with slash commands, autocomplete, and ESC-to-interrupt
 - Build / Plan / Chat modes 
+- Per-model reasoning effort: the model picker offers supported levels after selection and `/effort` changes them later; `ultra` enables proactive multi-agent delegation in Build mode
 - OpenCode-style agents — primary agents (`build`/`plan`/`chat`) plus delegating subagents (`explore`, `scout`, `general`) invoked automatically via the `task` tool or manually via `@agent` mentions
 - LOOM.md / AGENTS.md project memory (cwd + parent directories) 
 - Multi-provider: Anthropic, OpenAI, NVIDIA, Google Gemini, OpenRouter, Local (Ollama), and custom OpenAI-compatible servers (LM Studio, vLLM, Atomic Chat, …) — with automatic retries (Retry-After aware), rate-limit waits, quota-driven model switching, and compact-and-retry on context overflow
 - Built-in tools: read, write, edit (multi-edit), bash (timeouts + interrupt), grep/glob (ripgrep-accelerated), repo_map (ranked file/symbol map), tool_search (loads deferred schemas), webfetch, todowrite, todoread, tasks — results capped at 100k chars
 - Adaptive tool schemas: optional built-ins and MCP tools load on demand through `tool_search`, keeping requests lean when servers expose many tools
 - Opt-in formatter + LSP verification: `formatter: true` formats writes/edits; `lsp: true` appends fresh diagnostics to the same tool result so the agent fixes type/lint errors in the same turn
+- LSP commands and tools: `/lsp` status/check/rename/references/code actions with multi-file workspace edits, dry runs, and overlapped-edit protection
+- Unified checkpoints: `/checkpoint`, `/checkpoints`, and `/rewind` restore both the working tree and conversation state together
+- GitHub workflows: `/github issue <n>`, `/github pr <n>`, and `/github ci [run]` drive issue-to-PR, PR review, and failed-CI repair through the authenticated `gh` CLI
+- Offline semantic code search: `/index` and the `semantic_search` tool use a cached, incremental TF-IDF index at `.loom/semantic-index.json` (no embeddings or network)
+- Permission profiles (`read-only`, `balanced`, `strict`, `full`) plus a redacted, rotating audit log at `.loom/audit.jsonl` with `/audit` tail/on/off/clear/export
+- Plugin system: project/global plugins under `.loom/plugins` and `~/.loom/plugins` can add tools (`plugin__<id>__<tool>`), hooks, and MCP servers
+- Multi-agent orchestration: review/fix loops and parallel specialist reviews via the `orchestrate` tool
+- Browser UI: `loom web` serves the shared-session web app; `loom attach <url>` connects a line-mode terminal to the same server
 - Agentic tool loop (multiple tool calls per turn)
 - MCP (Model Context Protocol) server integration — MCP tools are permission-gated (`mcp` rule, default ask)
 - Drag-to-copy selections; paste text, clipboard images, and file paths (attachments are sent to vision-capable models)
@@ -137,6 +146,8 @@ loom --version
 loom --help
 loom --basic                      # skip TUI, use line-mode REPL
 loom acp                          # ACP subprocess mode for editor integrations
+loom web [--port 4096] [--no-open] # browser UI (shared sessions, SSE streaming)
+loom attach <url>                 # line-mode terminal attached to `loom web`
 loom auth login [provider]        # sign in with an API key or provider OAuth
 loom auth list                    # list saved credentials (secrets redacted)
 loom auth status                  # credential + token expiry status
@@ -253,7 +264,20 @@ Zed (add to `~/.config/zed/settings.json`, then Command Palette → `agent: new 
 Full transport spec, JetBrains/Neovim configs, the protocol walkthrough, and a
 self-test client (`node scripts/acp-smoke.js`) live in **[docs/acp.md](docs/acp.md)**.
 
-## Slash Commands (49 total)
+## Web UI (`loom web`)
+
+`loom web` starts a local browser interface that drives the same core session
+loop as the TUI and ACP, so providers, tools, MCP servers, and saved sessions
+are shared. The self-contained UI offers a responsive thread rail with search,
+streaming Markdown/tool/reasoning output, Build/Plan/Chat modes, and
+light/dark themes. It supports live Server-Sent Events streaming, session
+browsing and resume, MCP server status, optional password auth via
+`LOOM_SERVER_PASSWORD`, mDNS, CORS, and `--hostname`/`--port`/`--no-open`
+flags. `loom attach <url>` connects a line-mode terminal to a running web
+server and shares its sessions. See **[docs/web.md](docs/web.md)** for security
+notes, configuration, CLI flags, and the HTTP API.
+
+## Slash Commands (57 total)
 
 Typing `/` shows a curated shortlist of the ten most-used commands; keep typing
 to search the full list (for example `/san` finds `/sandbox`).
@@ -279,7 +303,10 @@ to search the full list (for example `/san` finds `/sandbox`).
 | `/budget` | `free\|cheap\|best\|auto` | Budget level |
 | `/new` | — | New session |
 | `/clear` | — | Clear the chat |
-| `/restore` | — | Restore earlier state |
+| `/restore` | — | Restore files from a restore point |
+| `/checkpoint` | `[label]` | Save files + conversation state |
+| `/checkpoints` | — | List saved checkpoints |
+| `/rewind` | `[number\|id\|last]` | Rewind files + conversation to a checkpoint |
 | `/settings` | — | Settings — details, thinking, vim |
 | `/sessions` | — | Browse saved sessions (this project) |
 | `/fork` | — | Fork the current session |
@@ -291,11 +318,12 @@ to search the full list (for example `/san` finds `/sandbox`).
 | `/skills` | `install\|remove` | Browse/toggle skills (model loads via `skill`); see skills.sh |
 | `/mcp` | `add\|remove\|toggle` | Manage MCP servers |
 | `/connectors` | `add\|remove\|toggle` | Manage connectors — presets (supabase, railway, vercel, …) or one-liners; also `loom add connector` |
-| `/permissions` | `reset\|auto` | Permission rules |
+| `/permissions` | `profile <name>\|auto\|reset` | Permission profile + rules |
 | `/exit` | — | Quit Loom Code |
 | `/subagents` | — | Subagent runs |
 | `/context` | — | Context window usage (live estimate) |
 | `/think` | `off\|low\|medium\|high` | Thinking budget |
+| `/effort` | `[level]` | Reasoning effort picker or set level |
 | `/approve` | — | Approve plan → Build |
 | `/tasks` | — | Background tasks |
 | `/share` | — | Export chat as HTML |
@@ -309,10 +337,87 @@ to search the full list (for example `/san` finds `/sandbox`).
 | `/redo` | — | Redo the last undone exchange |
 | `/undo-files` | — | Rewind working tree to last undo point |
 | `/export` | — | Export chat as markdown |
+| `/github` | `issue <n>\|pr <n>\|ci [run]` | GitHub issue-to-PR, PR review, and CI repair workflows |
+| `/index` | `[query\|rebuild]` | Semantic code search or rebuild the local index |
+| `/lsp` | `check\|rename\|refs\|actions` | LSP status, diagnostics, rename, references, code actions |
+| `/audit` | `tail [n]\|on\|off\|clear\|export` | Inspect or manage the audit log |
 
 Aliases still work when typed but are hidden from the picker to keep it
-clean: `/model` → `/models`, `/thinking` + `/details` → `/settings`,
-`/rewind` → `/restore`.
+clean: `/model` → `/models`, `/thinking` + `/details` → `/settings`.
+
+`/effort` opens the effort picker when run without arguments; `/effort <level>`
+saves directly. Levels are clamped to what the active model supports (Claude
+4.6+/5.x, GPT-5/6, and modern DeepSeek models have model-specific subsets;
+unsupported models ignore it). `default` leaves the provider/model default
+unspecified. `ultra` is client-side: it sends the provider's maximum effort and
+adds proactive multi-agent delegation guidance (`spawn_agents`/`task`) in Build
+mode only, never in Plan/Chat or subagent runs (child sessions and `@agent` turns).
+
+`/rewind` restores a unified checkpoint (working tree plus conversation);
+`/restore` restores file-only restore points captured automatically before
+each prompt.
+
+## Checkpoints, GitHub workflows, search, and plugins
+
+### Unified checkpoints and rewind
+
+The TUI captures a checkpoint before each turn pairing a file restore point
+with the conversation transcript, todos, and display state. Use:
+
+- `/checkpoint [label]` — save the current files and conversation state.
+- `/checkpoints` — list saved checkpoints newest first.
+- `/rewind [number|id|last]` — restore the working tree and conversation to a
+  checkpoint (files are restored first; the transcript and todos follow).
+
+Checkpoints are stored per project in `~/.loom/checkpoints.json` (capped at 20);
+file snapshots live in `~/.loom/restore.json` (override with
+`LOOM_CHECKPOINTS_FILE` / `LOOM_RESTORE_FILE`). `/restore` and `/undo-files`
+remain available for file-only restore points.
+
+### GitHub workflows (`/github`)
+
+With the GitHub CLI (`gh`) authenticated, `/github` drives three workflows
+against the current repository:
+
+- `/github issue <number|url>` — fetches the issue, creates branch
+  `loom/issue-<n>` (or a supplied branch), and prompts the coder agent to
+  implement it and prepare a PR.
+- `/github pr <number|url>` — fetches the PR diff and prompts the reviewer
+  agent for a structured review.
+- `/github ci [run-id]` — diagnoses the latest failed workflow run (or a
+  specific run id) and prompts the coder agent to fix it.
+
+### Semantic search and LSP
+
+`/index <query>` searches the local offline semantic index and `/index rebuild`
+rebuilds it (and `/index status` shows stats). The index is cached at
+`.loom/semantic-index.json`, updated incrementally by mtime/size, and requires
+no network or embedding model. The `semantic_search` tool exposes the same
+engine to the agent.
+
+`/lsp` manages opt-in Language Server Protocol servers (`on`, `off`, per-server
+toggles), diagnostics (`check <file>`), multi-file `rename`, `refs`/`references`,
+and `actions`/`code-actions` at 1-based `file line:col` positions. Renames
+support `--dry-run`; edits are UTF-16/CRLF-safe and overlap-checked. The `lsp`
+tool exposes the same operations to the agent when enabled.
+
+### Plugins (`.loom/plugins` and `~/.loom/plugins`)
+
+Each plugin is a directory with a `plugin.json` manifest (or a `package.json`
+with a `loom` section, or just `index.js`). Project plugins under
+`.loom/plugins` override global plugins with the same id. Entry modules export
+`tools`, `hooks` (`preToolUse`, `postToolUse`, `stop`, `userPromptSubmit`,
+`subagentStop`), and/or `mcpServers`. Plugin tools are namespaced as
+`plugin__<pluginId>__<toolName>` and gated by the `plugin` permission key
+(default ask); command hooks can block (`preToolUse`, `userPromptSubmit`) or
+observe tool lifecycle events.
+
+### Multi-agent orchestration
+
+The `orchestrate` tool runs a bounded coder/reviewer fix loop (up to 5
+iterations) or parallel specialist reviews (up to 4 reviewers), aggregates
+severity-tagged findings, and enforces approval/usage limits. Reviewers return
+structured `approved`/`summary`/`issues` JSON that is parsed and normalized.
 
 ## Keybindings
 
@@ -485,7 +590,14 @@ LoomCode/
 │   │   ├── cli.js           # Interactive REPL + slash commands
 │   │   ├── session.js       # Conversation + agent tool loop
 │   │   ├── agents.js        # agent registry + subagent runner
-│   │   ├── permissions.js   # Command permission checks
+│   │   ├── permissions.js   # Command permission checks + profiles
+│   │   ├── audit-log.js     # Redacted, rotating audit log
+│   │   ├── checkpoints.js   # Unified file + conversation checkpoints
+│   │   ├── github-workflows.js # Issue-to-PR, PR review, CI repair
+│   │   ├── lsp.js           # LSP client + diagnostics/refactor tools
+│   │   ├── orchestration.js # Review/fix loops + parallel review
+│   │   ├── plugins.js       # Plugin loader (tools/hooks/MCP)
+│   │   ├── semantic-index.js # Offline TF-IDF semantic search
 │   │   ├── platform.js      # OS/platform detection
 │   │   ├── pty.js           # PTY-backed shell streaming
 │   │   ├── session-store.js # Persisted sessions
@@ -507,6 +619,11 @@ LoomCode/
 │   ├── config/
 │   │   ├── settings.js      # ~/.loom/config.json persistence
 │   │   └── provider-cmd.js  # /connect command logic
+│   ├── web/
+│   │   ├── web-server.js     # Browser UI HTTP server + SSE streaming
+│   │   ├── attach.js         # Line-mode terminal attachment client
+│   │   ├── index.html        # Single-page web client
+│   │   └── graph-view.html   # Force-directed memory graph view
 │   └── tui/
 │       ├── App.tsx           # Root component + keyboard routing + slash commands
 │       ├── design.ts         # Palette, themes, glyphs, wordmarks, splash robot
@@ -516,7 +633,7 @@ LoomCode/
 │       ├── toolkit.ts        # Tool output formatting helpers
 │       ├── reports.ts        # /help, /status, /keybinds text
 │       ├── suite-home.ts     # Temp HOME for the interactive test suite
-│       ├── test-interactive.tsx  # 49 keyboard-interaction tests
+│       ├── test-interactive.tsx  # 54 keyboard-interaction tests
 │       ├── shell/
 │       │   ├── Boot.tsx      # Splash: anchored robot head, tagline, composer
 │       │   ├── LoomBar.tsx   # Composer + status rows
@@ -562,6 +679,11 @@ Config is stored at `~/.loom/config.json` (permissions: 0600). Includes:
 - `customProviders` — user-defined OpenAI-compatible providers (name, base URL,
   model IDs)
 - `maxTokens`, `temperature` — model settings
+- `effortLevel` — reasoning effort for supported models: `default`, `low`,
+  `medium`, `high`, `xhigh`, `max`, or `ultra` (client mode: maximum provider
+  effort plus proactive Build-mode subagent delegation). Choose it after
+  picking a model or with `/effort`; unsupported levels clamp to the active
+  model's highest supported level
 - `requestTimeoutMs`, `toolTimeoutMs`, `subagentTimeoutMs` — hard production
   limits for model calls, tools, and delegated work (defaults: 10m, 3m, 15m)
 - `toolSchemaMode` — `auto` (default) hides optional/MCP schemas only when the
@@ -572,7 +694,11 @@ Config is stored at `~/.loom/config.json` (permissions: 0600). Includes:
 - `compactBackgroundThreshold` — warm a structured summary in the background at
   this fraction (default `0.6`; `0`/`false` disables it)
 - `permission` — OpenCode-style permission tree (see below)
+- `permissionProfile` — named permission profile: `balanced` (default),
+  `read-only`, `strict`, or `full`
 - `permissionRules` — rules saved from the permission popup ("Always allow"/"Never")
+- `auditLog` — append a redacted audit log to `<cwd>/.loom/audit.jsonl`
+  (default `true`; `LOOM_AUDIT_FILE` overrides the path)
 - `formatter`, `lsp` — opt-in post-edit formatting and LSP diagnostics (both
   `false` by default; `true` enables all built-ins, or use an object of
   per-tool overrides)
@@ -611,11 +737,48 @@ characters and `?` a single one, and `~`/`$HOME` are expanded in paths.
 ```
 
 Available permission keys: `read`, `edit` (covers edit/write), `glob`, `grep`,
-`bash`, `task`, `skill`, `lsp`, `question`, `webfetch`, `websearch`,
-`external_directory` (paths outside the working directory), and `doom_loop`
-(three identical tool calls in a row). Most tools default to `allow`;
-`edit`/`bash`/`task`/`skill`/`external_directory`/`doom_loop` default to `ask`,
-and `read` denies `*.env`/`*.env.*` files (except `*.env.example`).
+`bash`, `task`, `skill`, `lsp`, `question`, `webfetch`, `websearch`, `browser`,
+`mcp`, `plugin`, `external_directory` (paths outside the working directory), and
+`doom_loop` (three identical tool calls in a row). Most tools default to
+`allow`; `edit`/`task`/`skill`/`mcp`/`plugin`/`question`/`external_directory`/
+`doom_loop` default to `ask`, and `bash` allows normal commands but still asks
+for dangerous heuristics (`rm -rf`, `sudo`, force-push, …) unless an exact saved
+rule permits them. `read` denies `*.env`/`*.env.*` files (except
+`*.env.example`); `browser` interactive actions (`click`/`fill`/`press`) ask.
+
+### Permission profiles
+
+Named profiles set a baseline tree layered beneath your `config.permission`
+rules and saved session rules:
+
+| Profile | Behavior |
+|---------|----------|
+| `read-only` | Read/search/web research only; edits, shell, delegation, MCP/plugins, and external paths denied |
+| `balanced` | Default built-in tree (normal shell allowed; edits, delegation, skills, MCP/plugins, and risky actions ask) |
+| `strict` | Ask before shell, edits, delegation, network, skills, browser interaction, and MCP/plugins; deny doom loops |
+| `full` | Allow tools and external paths; destructive shell heuristics still ask unless auto mode approves them |
+
+Use `/permissions profile <name>`, `/permissions` to show the active profile and
+resolved rules, `/permissions auto` to toggle auto-approval, or
+`/permissions reset` to clear saved session rules. Aliases such as `readonly`,
+`default`, `safe`, and `trusted` are accepted. `question` stays `ask` in every
+profile so the ask tool never bypasses the permission flow.
+
+Precedence: safety heuristics for dangerous bash → exact session rule → session
+`*` rule → agent-scoped tree → `config.permission` → active profile → built-in
+defaults. `full` allows tools/paths/doom-loop rules but built-in destructive
+bash heuristics still ask unless auto mode approves them.
+
+### Audit log
+
+When `auditLog` is enabled (the default), Loom appends JSONL events to
+`<cwd>/.loom/audit.jsonl` (override with `LOOM_AUDIT_FILE`) for tool calls
+(decision, source, auto/approved status, error, duration, truncated input/result
+preview), permission/profile changes, and saved-rule transitions. Sensitive
+keys and secret-looking values are redacted, values are bounded, and the file
+rotates to `.1` at 2 MB. Use `/audit` to inspect status/tail, toggle logging
+(`/audit on|off`, persisted in config), clear the log, or export it to another
+path; `/audit tail [n]` defaults to 20 rows and clamps at 200.
 
 When the model asks for permission, the TUI popup offers Allow, Always allow,
 Deny, or a typed answer. "Always allow"/"Never" persist a rule to

@@ -21,10 +21,11 @@ import {
   showToolDetails, setShowToolDetails, showThinking, setShowThinking,
   permission, requestPermission, toasts, setSuggestions, setAutoKind, setAutoIndex,
   setUserExpandedIdx, vimMode, vimNormal, autoPerm, pointer,
-  attachments, setAttachments, clearAttachments, sessionId,
+  attachments, setAttachments, clearAttachments, sessionId, refreshProviderState,
 } from "./store.ts";
 import { setClipboardImageReaderForTest } from "./clipboard.ts";
 import { loadSession } from "../core/session-store.js";
+import { loadConfig } from "../config/settings.js";
 import { palette, setTheme, themeName, themeOptions, THEMES, WORDMARK, SPLASH_ART, ROBOT_FRAMES, VERSION } from "./design.ts";
 
 const strip = (s: string) => s.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, "").replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "");
@@ -1121,6 +1122,46 @@ header("54: custom OpenAI-compatible provider setup");
   const toast = toasts().map(x => String(x.text)).join("|");
   console.assert(/Atomic Chat/.test(toast), "FAIL: custom setup toast missing, got: " + toast);
   ok("custom provider wizard");
+}
+
+header("55: effort picker after model choice and /effort command");
+{
+  resetUi();
+  getSession().setModel("anthropic", "claude-sonnet-5-5");
+  refreshProviderState();
+  await runSlash("/models");
+  const m = modal();
+  console.assert(m?.type === "select", "FAIL: /models should open the model picker");
+  const modelOpt = (m?.options || []).find((o: any) => o.value === "claude-sonnet-5-5" && o.provider === "anthropic");
+  console.assert(!!modelOpt, "FAIL: Sonnet 5.5 option missing from model picker");
+  if (modelOpt) m.onPick(modelOpt.value, modelOpt);
+  await waitFor(() => String(modal()?.title || "").includes("Effort"), "effort picker after model choice");
+  const ef = modal();
+  console.assert(ef?.type === "select" && String(ef.title).includes("Effort"), "FAIL: effort picker should open after choosing a capable model");
+  const opts = ef?.options || [];
+  console.assert(opts.some((o: any) => o.value === "default"), "FAIL: effort default option missing");
+  console.assert(opts.some((o: any) => o.value === "xhigh"), "FAIL: effort xhigh option missing for Sonnet 5.5");
+  console.assert(!opts.some((o: any) => o.value === "ultra"), "FAIL: Sonnet 5.5 should not offer ultra");
+  const f55 = await waitForFrame(x => x.includes("Select Effort") && x.includes("Extra High"), "effort picker frame");
+  console.assert(f55.includes("Extra High"), "FAIL: effort picker rows missing");
+  const xh = opts.find((o: any) => o.value === "xhigh");
+  ef.onPick("xhigh", xh);
+  await sleep(250);
+  console.assert(loadConfig().effortLevel === "xhigh", "FAIL: effort picker choice should persist");
+  console.assert(getSession().config.effortLevel === "xhigh", "FAIL: live session should see effort");
+  console.assert(modal() === null, "FAIL: effort picker should close after choosing");
+  console.assert(toasts().some(t => /Effort/.test(String(t.text))), "FAIL: effort toast missing");
+
+  await runSlash("/effort max");
+  console.assert(loadConfig().effortLevel === "max", "FAIL: /effort max should persist");
+  console.assert(getSession().config.effortLevel === "max", "FAIL: /effort should refresh live session config");
+  await runSlash("/effort");
+  await waitFor(() => String(modal()?.title || "").includes("Effort"), "effort picker from /effort");
+  console.assert((modal()?.options || []).some((o: any) => o.value === "max"), "FAIL: /effort should open the picker");
+  closeModal();
+  await runSlash("/effort default");
+  console.assert(loadConfig().effortLevel === "default", "FAIL: /effort default should reset");
+  ok("effort picker + /effort");
 }
 
 console.log("");

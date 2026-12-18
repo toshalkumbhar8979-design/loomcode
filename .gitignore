@@ -28,3 +28,6 @@ UPCOMING-FEATURES.md
 .loom/shares/
 .loom/worktrees/
 .loom/patches/
+.loom/audit.jsonl
+.loom/audit.jsonl.*
+.loom/semantic-index.json

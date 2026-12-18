@@ -15,18 +15,18 @@
 
 Exactly: `bun run test` — must exit 0. It runs four stages:
 
-1. `bun run src/tui/test-interactive.tsx` — 54 keyboard-interaction tests of
+1. `bun run src/tui/test-interactive.tsx` — 55 keyboard-interaction tests of
    the OpenTUI interface (splash, slash popup, paste, image/file tokens,
    busy-submit hold, caret editing, markdown rendering, permission popup,
    /budget, /skills, /mcp, /connectors, /sandbox wizard, keybind rebinds,
    /undo /redo /export, /review, /attach, /fork, /doctor, custom provider
-   setup).
-   **Verify the `ALL 54 TESTS PASSED` line**: `src/tui-preload.js` records
+   setup, effort picker).
+   **Verify the `ALL 55 TESTS PASSED` line**: `src/tui-preload.js` records
    `uncaughtException` into `~/.loom/tui-crash.log` instead of crashing, so an
    import-time error in the TUI layer can make this stage print nothing and
    still exit 0 (silent no-op). If the summary is missing, check that log.
 2. `bun run test:unit` — `bun test` over the core test files
-   (434 pass / 2 skip across 38 files). When you add a test file under `src/`,
+   (519 pass / 2 skip across 46 files). When you add a test file under `src/`,
    register it in the `test:unit` script in `package.json` or it will NOT run
    in CI.
 3. `bun run eval:harness` — offline scripted agent-loop scenarios in throwaway

@@ -35,6 +35,10 @@ const DEFAULTS = {
   },
   maxTokens: 16384,
   temperature: 0.3,
+  // Reasoning effort: default | low | medium | high | xhigh | max | ultra.
+  // Each provider clamps it to the active model's supported levels; default
+  // leaves the provider/model effort unspecified.
+  effortLevel: 'default',
   // Hard service-level limits. A stuck provider, tool, or child cannot hold a
   // production turn indefinitely.
   requestTimeoutMs: 600000,
@@ -63,6 +67,12 @@ const DEFAULTS = {
   // all built-ins. object = built-ins + per-id overrides/customs.
   formatter: false,
   lsp: false,
+  // Named OpenCode-style permission preset; custom config.permission rules
+  // and saved session rules still take precedence over the profile.
+  permissionProfile: 'balanced',
+  // Append redacted tool-call and permission-policy events to
+  // <cwd>/.loom/audit.jsonl. Set false (or /audit off) to disable.
+  auditLog: true,
   baseUrls: {
     anthropic: 'https://api.anthropic.com',
     openai: 'https://api.openai.com/v1',

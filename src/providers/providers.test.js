@@ -120,11 +120,10 @@ test("anthropic buildBody: extended thinking enabled for reasoning models", () =
     maxTokens: 8192,
     temperature: 0.7,
   });
-  expect(body.thinking).toEqual({ type: "enabled", budget_tokens: 4096 });
-  // Extended thinking requires temperature unset.
+  // Sonnet 5.5 uses adaptive thinking, not the legacy budget_tokens form.
+  expect(body.thinking).toEqual({ type: "adaptive" });
   expect(body.temperature).toBeUndefined();
-  // Budget stays below max_tokens so output tokens remain.
-  expect(body.thinking.budget_tokens).toBeLessThan(body.max_tokens);
+  expect(body.max_tokens).toBe(8192);
   // No thinking block without the flag.
   const plain = anthropic.buildBody([{ role: "user", content: "x" }], { model: SONNET });
   expect(plain.thinking).toBeUndefined();

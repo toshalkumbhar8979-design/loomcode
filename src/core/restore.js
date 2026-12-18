@@ -5,7 +5,9 @@ const fsp = fs.promises;
 const path = require('path');
 const os = require('os');
 
-const RESTORE_FILE = process.env.LOOM_RESTORE_FILE || path.join(os.homedir(), '.loom', 'restore.json');
+function restoreFile() {
+  return process.env.LOOM_RESTORE_FILE || path.join(os.homedir(), '.loom', 'restore.json');
+}
 const MAX_POINTS = 20;
 
 // Mirrors the TUI file walker's ignore list (node_modules, .git, dist, …) and
@@ -150,7 +152,7 @@ function compactPoints(points) {
 
 function loadPoints() {
   let points;
-  try { points = JSON.parse(fs.readFileSync(RESTORE_FILE, 'utf8')); } catch { return []; }
+  try { points = JSON.parse(fs.readFileSync(restoreFile(), 'utf8')); } catch { return []; }
   const result = compactPoints(points);
   if (result.changed) savePoints(result.points);
   return result.points;
@@ -158,7 +160,7 @@ function loadPoints() {
 
 async function loadPointsAsync() {
   let points;
-  try { points = JSON.parse(await fsp.readFile(RESTORE_FILE, 'utf8')); } catch { return []; }
+  try { points = JSON.parse(await fsp.readFile(restoreFile(), 'utf8')); } catch { return []; }
   const result = compactPoints(points);
   if (result.changed) await savePointsAsync(result.points);
   return result.points;
@@ -166,19 +168,19 @@ async function loadPointsAsync() {
 
 function savePoints(points) {
   try {
-    fs.mkdirSync(path.dirname(RESTORE_FILE), { recursive: true });
-    fs.writeFileSync(RESTORE_FILE, JSON.stringify(points));
-    try { fs.chmodSync(RESTORE_FILE, 0o600); } catch {}
+    fs.mkdirSync(path.dirname(restoreFile()), { recursive: true });
+    fs.writeFileSync(restoreFile(), JSON.stringify(points));
+    try { fs.chmodSync(restoreFile(), 0o600); } catch {}
   } catch {}
 }
 
 async function savePointsAsync(points) {
-  const tmp = RESTORE_FILE + '.' + process.pid + '.tmp';
+  const tmp = restoreFile() + '.' + process.pid + '.tmp';
   try {
-    await fsp.mkdir(path.dirname(RESTORE_FILE), { recursive: true });
+    await fsp.mkdir(path.dirname(restoreFile()), { recursive: true });
     await fsp.writeFile(tmp, JSON.stringify(points));
-    await fsp.rename(tmp, RESTORE_FILE);
-    try { await fsp.chmod(RESTORE_FILE, 0o600); } catch {}
+    await fsp.rename(tmp, restoreFile());
+    try { await fsp.chmod(restoreFile(), 0o600); } catch {}
   } catch {
     try { await fsp.rm(tmp, { force: true }); } catch {}
   }

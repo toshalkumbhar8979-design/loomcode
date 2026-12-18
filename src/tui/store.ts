@@ -566,7 +566,7 @@ export function wireTodoEvents() {
 // Terse descs only: this list feeds the popup + command palette, so every
 // extra word adds clutter. Syntax lives in `args` and shows up in /help,
 // NOT in the popup. Aliases keep their handlers but stay out of the list:
-//   /model → /models · /thinking + /details → /settings · /rewind → /restore
+//   /model → /models · /thinking + /details → /settings
 export interface SlashCmd { cmd: string; desc: string; args?: string; featured?: boolean; }
 
 export const SLASH_LIST: SlashCmd[] = [
@@ -585,7 +585,7 @@ export const SLASH_LIST: SlashCmd[] = [
   { cmd: "budget", desc: "Budget level", args: "free | cheap | best | auto" },
   { cmd: "new", desc: "New session" },
   { cmd: "clear", desc: "Clear the chat" },
-  { cmd: "restore", desc: "Restore earlier state" },
+  { cmd: "restore", desc: "Restore files from a restore point" },
   { cmd: "settings", featured: true, desc: "Settings — details and thinking" },
   { cmd: "sessions", desc: "Browse saved sessions", featured: true },
   { cmd: "theme", desc: "Switch UI theme" },
@@ -593,7 +593,7 @@ export const SLASH_LIST: SlashCmd[] = [
   { cmd: "skills", desc: "Manage skills", args: "install <dir|git> | remove <name>" },
   { cmd: "mcp", desc: "Manage MCP servers", args: "add <name> <cmd> | remove | toggle" },
   { cmd: "connectors", desc: "Manage connectors", args: "add <preset|spec> | remove | toggle" },
-  { cmd: "permissions", desc: "Permission rules", args: "reset | auto" },
+  { cmd: "permissions", desc: "Permission profile + rules", args: "profile <name> | auto | reset" },
   { cmd: "exit", desc: "Quit Loom Code", featured: true },
   // Newer commands sit at the END so early rows (help/connect/…) keep their
   // popup positions — the interactive suite and muscle memory rely on it.
@@ -621,6 +621,14 @@ export const SLASH_LIST: SlashCmd[] = [
   { cmd: "attach", desc: "Attach a file by path", args: "<path>" },
   { cmd: "update", desc: "Check for a newer version", featured: true },
   { cmd: "doctor", desc: "Run diagnostics" },
+  { cmd: "checkpoint", desc: "Save files + conversation state", args: "[label]" },
+  { cmd: "checkpoints", desc: "List saved checkpoints" },
+  { cmd: "rewind", desc: "Rewind files + conversation", args: "[number|id|last]" },
+  { cmd: "github", desc: "GitHub issue/PR/CI workflows", args: "issue <n> | pr <n> | ci [run]" },
+  { cmd: "index", desc: "Semantic code search / rebuild", args: "[query|rebuild]" },
+  { cmd: "lsp", desc: "LSP diagnostics / rename / references", args: "[check|rename|refs|actions]" },
+  { cmd: "audit", desc: "Audit log", args: "tail [n] | on | off | clear | export" },
+  { cmd: "effort", desc: "Reasoning effort", args: "default | low | medium | high | xhigh | max | ultra" },
 ];
 
 // ─── TUI prefs ───

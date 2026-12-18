@@ -35,7 +35,7 @@ const DANGER_PATTERNS = [
 // user config).
 const PERMISSION_KEYS = [
   'read', 'edit', 'glob', 'grep', 'bash', 'task', 'skill', 'lsp', 'question',
-  'webfetch', 'websearch', 'browser', 'mcp',
+  'webfetch', 'websearch', 'browser', 'mcp', 'plugin',
   'external_directory', 'doom_loop',
 ];
 
@@ -51,6 +51,9 @@ const DEFAULT_PERMISSIONS = {
   // tool name (mcp__<server>__<tool>), so the user can allow one server or
   // tool precisely: {"permission": {"mcp": {"mcp__github__*": "allow"}}}.
   mcp: 'ask',
+  // Third-party plugin tools (plugin__<plugin>__<tool>) can do anything the
+  // plugin author wrote — prompt by default. Patterns match the full tool name.
+  plugin: 'ask',
   doom_loop: 'ask',
   external_directory: 'ask',
   read: {
@@ -79,11 +82,13 @@ const TOOL_TO_PERMISSION = {
   glob: 'glob',
   grep: 'grep',
   repo_map: 'read',
+  semantic_search: 'read',
   tool_search: 'read',
   bash: 'bash',
   sandbox: 'bash',   // same command gate as bash (danger heuristics apply)
   task: 'task',
   spawn_agents: 'task',
+  orchestrate: 'task',
   skill: 'skill',
   lsp: 'lsp',
   question: 'question',
@@ -185,6 +190,12 @@ function splitRuleKey(key) {
   return i === -1 ? null : { permKey: s.slice(0, i), arg: s.slice(i + 1) };
 }
 
+/**
+ * @typedef {Object} PermissionResolution
+ * @property {'allow'|'ask'|'deny'} action
+ * @property {string} source
+ */
+
 class PermissionManager {
   constructor() {
     this.sessionRules = new Map(); // legacy exact-command rules (popup picks)
@@ -194,6 +205,7 @@ class PermissionManager {
     this.agentId = null;           // current agent for agent-scoped rules
     this.auto = false;             // auto-approve mode (off by default)
     this.cwd = process.cwd();
+    this.profile = 'balanced';     // named permission preset (config.permissionProfile)
   }
 
   loadRules(rules) {
@@ -206,10 +218,29 @@ class PermissionManager {
 
   loadConfig(cfg) {
     this.config = cfg || null;
+    const profile = normalizeProfileName(cfg && /** @type {any} */ (cfg).permissionProfile);
+    this.profile = profile || 'balanced';
   }
 
   setAgent(agentId) { this.agentId = agentId || null; }
   setAuto(on) { this.auto = !!on; }
+
+  /**
+   * Change the active permission profile without writing config (the session
+   * persists it). Returns null for an unknown profile.
+   * @param {string} name
+   * @returns {{ profile: string, previous: string, changed: boolean }|null}
+   */
+  setProfile(name) {
+    const next = normalizeProfileName(name);
+    if (!next) return null;
+    const previous = this.profile || 'balanced';
+    this.profile = next;
+    if (this.config) this.config = { ...this.config, permissionProfile: next };
+    return { profile: next, previous, changed: previous !== next };
+  }
+
+  getProfile() { return this.profile || 'balanced'; }
 
   _match(cmd, patterns) {
     const lower = (cmd || '').toLowerCase();
@@ -284,53 +315,102 @@ class PermissionManager {
    * the agent id for task, the skill name for skill, etc. Returns
    * 'allow' | 'ask' | 'deny'.
    */
-  resolve(toolName, arg) {
-    // mcp__<server>__<tool> names resolve through the 'mcp' permission key
-    // (patterns match the full tool name).
-    const key = (toolName && toolName.indexOf('mcp__') === 0)
-      ? 'mcp'
-      : (TOOL_TO_PERMISSION[toolName] !== undefined ? TOOL_TO_PERMISSION[toolName] : toolName);
-    if (!key) return 'allow';
+  /**
+   * Resolve the configured/profile permission tree (before defaults), in
+   * precedence order: custom config.permission, then the active profile.
+   * @param {string} key
+   * @param {string} arg
+   * @returns {PermissionResolution|null}
+   */
+  _matchConfiguredTree(key, arg) {
+    const cfgPerm = this.config && this.config.permission;
+    if (cfgPerm != null) {
+      const node = typeof cfgPerm === 'string'
+        ? cfgPerm
+        : (Object.prototype.hasOwnProperty.call(cfgPerm, key)
+            ? cfgPerm[key]
+            : (Object.prototype.hasOwnProperty.call(cfgPerm, '*') ? cfgPerm['*'] : null));
+      const v = matchNode(node, arg);
+      if (v) return { action: /** @type {'allow'|'ask'|'deny'} */ (v), source: 'config' };
+    }
+    const profile = PERMISSION_PROFILES[this.getProfile()];
+    const tree = profile && profile.tree;
+    if (tree != null) {
+      const node = typeof tree === 'string'
+        ? tree
+        : (Object.prototype.hasOwnProperty.call(tree, key)
+            ? tree[key]
+            : (Object.prototype.hasOwnProperty.call(tree, '*') ? tree['*'] : null));
+      const v = matchNode(node, arg);
+      if (v) return { action: /** @type {'allow'|'ask'|'deny'} */ (v), source: 'profile' };
+    }
+    return null;
+  }
 
-    // Safety heuristics always run for dangerous shell commands — even when
-    // a rule would allow the rest (defense in depth; unavoidable on
-    // "git push --force" unless the user explicitly disabled them).
-    if (key === 'bash' && this.isDangerous(String(arg || ''))) {
-      // An exact session rule overrides heuristics ("Always allow" picked in
-      // the popup for this very command).
+  /**
+   * Resolve a permission key/tool to its action plus the reason that decided
+   * it (session-rule, safety, agent, config, profile, or default).
+   * @param {string} key
+   * @param {string} arg
+   * @param {boolean} isTool
+   * @returns {PermissionResolution}
+   */
+  _resolveDetailed(key, arg, isTool) {
+    // Safety heuristics always run for dangerous shell commands, even when a
+    // rule would allow the rest. An exact session rule can override them.
+    if (isTool && key === 'bash' && this.isDangerous(String(arg || ''))) {
       const exact = this.getRuleFor(key, arg);
-      if (exact === 'allow') return 'allow';
-      if (exact === 'deny') return 'deny';
-      return 'ask';
+      if (exact === 'allow') return { action: 'allow', source: 'session-rule' };
+      if (exact === 'deny') return { action: 'deny', source: 'session-rule' };
+      return { action: 'ask', source: 'safety' };
     }
 
-    // 1. Exact session rule (popup "Always allow"/"Always deny") — the
-    //    strongest signal; namespaced by permission key, with legacy flat
-    //    rules as a fallback.
+    // 1. Exact session rule (popup "Always allow"/"Always deny").
     const exact = this.getRuleFor(key, arg);
-    if (exact) return exact;
-    if (key === 'bash' && this.sessionRules.has('*')) return this.sessionRules.get('*');
+    if (exact) return { action: /** @type {'allow'|'ask'|'deny'} */ (exact), source: 'session-rule' };
+    if (key === 'bash' && this.sessionRules.has('*')) {
+      return { action: /** @type {'allow'|'ask'|'deny'} */ (this.sessionRules.get('*')), source: 'session-rule' };
+    }
 
-    const cfgPerm = this.config && this.config.permission;
     // 2. Agent-scoped rules take precedence over the global permission tree.
     const agentTree = this.agentId && this.config && this.config.agent && this.config.agent[this.agentId]
       ? this.config.agent[this.agentId].permission
       : null;
     if (agentTree) {
       const v = matchNode(agentTree[key] ?? agentTree['*'], arg);
-      if (v) return v;
+      if (v) return { action: /** @type {'allow'|'ask'|'deny'} */ (v), source: 'agent' };
     }
 
-    // 3. Global permission tree from config.permission.
-    if (cfgPerm != null) {
-      const v = matchNode(typeof cfgPerm === 'string' ? cfgPerm : (cfgPerm[key] ?? cfgPerm['*']), arg);
-      if (v) return v;
-    }
+    // 3. Global config.permission, then the active permission profile.
+    const configured = this._matchConfiguredTree(key, arg);
+    if (configured) return configured;
 
     // 4. Defaults.
     const def = DEFAULT_PERMISSIONS[key];
     const d = matchNode(def ?? DEFAULT_PERMISSIONS['*'], arg) ?? matchNode(DEFAULT_PERMISSIONS['*'], arg);
-    return d || 'allow';
+    return { action: /** @type {'allow'|'ask'|'deny'} */ (d || 'allow'), source: 'default' };
+  }
+
+  /**
+   * @param {string} toolName
+   * @param {string} arg
+   * @returns {PermissionResolution}
+   */
+  resolveDetailed(toolName, arg) {
+    // mcp__<server>__<tool> names resolve through the 'mcp' permission key and
+    // plugin__<plugin>__<tool> names through 'plugin' (patterns match the full
+    // tool name).
+    const key = (toolName && toolName.indexOf('mcp__') === 0)
+      ? 'mcp'
+      : (toolName && toolName.indexOf('plugin__') === 0)
+        ? 'plugin'
+        : (TOOL_TO_PERMISSION[toolName] !== undefined ? TOOL_TO_PERMISSION[toolName] : toolName);
+    if (!key) return { action: 'allow', source: 'always' };
+    return this._resolveDetailed(key, arg, true);
+  }
+
+  resolve(toolName, arg) {
+    return this.resolveDetailed(toolName, arg).action;
   }
 
   /**
@@ -354,9 +434,11 @@ class PermissionManager {
    */
   resolveKey(permKey, arg) {
     const exact = this.getRuleFor(permKey, arg);
-    if (exact) return exact;
-    if (this.sessionRules.has('*')) return this.sessionRules.get('*');
-    const cfgPerm = this.config && this.config.permission;
+    if (exact) return exact === 'deny' ? 'deny' : exact;
+    if (this.sessionRules.has('*')) {
+      const star = this.sessionRules.get('*');
+      return star === 'deny' ? 'deny' : star;
+    }
     const agentTree = this.agentId && this.config && this.config.agent && this.config.agent[this.agentId]
       ? this.config.agent[this.agentId].permission
       : null;
@@ -364,10 +446,8 @@ class PermissionManager {
       const v = matchNode(agentTree[permKey] ?? agentTree['*'], arg);
       if (v) return v;
     }
-    if (cfgPerm != null) {
-      const v = matchNode(typeof cfgPerm === 'string' ? cfgPerm : (cfgPerm[permKey] ?? cfgPerm['*']), arg);
-      if (v) return v;
-    }
+    const configured = this._matchConfiguredTree(permKey, arg);
+    if (configured) return configured.action;
     const def = DEFAULT_PERMISSIONS[permKey];
     const d = matchNode(def ?? DEFAULT_PERMISSIONS['*'], arg) ?? matchNode(DEFAULT_PERMISSIONS['*'], arg);
     return d || 'allow';
@@ -375,13 +455,15 @@ class PermissionManager {
 
   /** The argument a permission key is matched against for a given tool call. */
   permissionArg(toolName, input, cwdOverride) {
+    if (typeof toolName === 'string' && toolName.indexOf('plugin__') === 0) return toolName;
     const cwd = cwdOverride || this.cwd || process.cwd();
     const inp = input || {};
     switch (toolName) {
       case 'bash':
       case 'sandbox': return String(inp.command ?? inp.args ?? '');
       case 'read':
-      case 'repo_map': return normPathArg(inp.filePath || inp.path || '', cwd);
+      case 'repo_map':
+      case 'semantic_search': return normPathArg(inp.filePath || inp.path || '', cwd);
       case 'tool_search': return String(inp.query ?? '');
       case 'edit':
       case 'write': return normPathArg(inp.filePath || inp.path || '', cwd);
@@ -392,8 +474,9 @@ class PermissionManager {
         const first = Array.isArray(inp.tasks) && inp.tasks[0] ? inp.tasks[0] : {};
         return String(first.agent ?? 'batch');
       }
+      case 'orchestrate': return String(inp.action ?? 'loop');
       case 'skill': return String(inp.id ?? inp.name ?? inp.skill ?? '');
-      case 'lsp': return String(inp.query ?? '');
+      case 'lsp': return normPathArg(inp.filePath || inp.query || '', cwd);
       case 'question':
       case 'ask': return String(inp.question ?? inp.text ?? '');
       case 'webfetch': return String(inp.url ?? '');
@@ -415,8 +498,117 @@ function commandRiskLabel(cmd) {
   return null;
 }
 
+
+// Permission profiles: named presets layered under user config and saved
+// session rules. "balanced" is the built-in default tree; the other profiles
+// add an explicit tree that custom config.permission rules can override.
+const READ_ONLY_READ = {
+  '*': 'allow',
+  '*.env': 'deny',
+  '*.env.*': 'deny',
+  '*.env.example': 'allow',
+};
+
+/**
+ * @typedef {Object} PermissionProfile
+ * @property {string} label
+ * @property {string} description
+ * @property {Object<string, any>|null} tree
+ */
+
+/** @type {Record<string, PermissionProfile>} */
+const PERMISSION_PROFILES = {
+  'read-only': {
+    label: 'Read-only',
+    description: 'Read/search/web research only; edits, shell, delegation, MCP/plugins and external paths denied.',
+    tree: {
+      '*': 'deny',
+      read: READ_ONLY_READ,
+      glob: 'allow',
+      grep: 'allow',
+      lsp: 'allow',
+      skill: 'allow',
+      question: 'ask',
+      webfetch: 'allow',
+      websearch: 'allow',
+      browser: { '*': 'allow', 'click*': 'deny', 'fill*': 'deny', 'press*': 'deny' },
+      external_directory: 'deny',
+      doom_loop: 'deny',
+    },
+  },
+  balanced: {
+    label: 'Balanced',
+    description: 'Default: read/search and normal shell allowed; edits, delegation, skills, MCP/plugins and risky actions ask.',
+    tree: null,
+  },
+  strict: {
+    label: 'Strict',
+    description: 'Ask before shell, edits, delegation, network, skills, browser interaction, and MCP/plugins; deny doom loops.',
+    tree: {
+      '*': 'ask',
+      read: READ_ONLY_READ,
+      glob: 'allow',
+      grep: 'allow',
+      lsp: 'allow',
+      skill: 'ask',
+      question: 'ask',
+      webfetch: 'ask',
+      websearch: 'ask',
+      browser: { '*': 'allow', 'click*': 'ask', 'fill*': 'ask', 'press*': 'ask' },
+      external_directory: 'ask',
+      doom_loop: 'deny',
+    },
+  },
+  full: {
+    label: 'Full',
+    description: 'Allow all tools and external paths; destructive shell heuristics still ask (use auto mode to auto-approve).',
+    tree: {
+      '*': 'allow',
+      read: { '*': 'allow' },
+      question: 'ask',
+      browser: { '*': 'allow' },
+      external_directory: 'allow',
+      doom_loop: 'allow',
+    },
+  },
+};
+
+const PROFILE_NAMES = Object.keys(PERMISSION_PROFILES);
+
+/**
+ * Normalize a profile alias to its canonical name, or null when unknown.
+ * @param {string} name
+ * @returns {string|null}
+ */
+function normalizeProfileName(name) {
+  const key = String(name || '').trim().toLowerCase().replace(/[_\s]+/g, '-');
+  if (!key) return null;
+  if (key === 'readonly' || key === 'read-only' || key === 'read') return 'read-only';
+  if (key === 'balanced' || key === 'default' || key === 'standard') return 'balanced';
+  if (key === 'strict' || key === 'safe') return 'strict';
+  if (key === 'full' || key === 'trusted' || key === 'unrestricted') return 'full';
+  return PERMISSION_PROFILES[key] ? key : null;
+}
+
+/**
+ * Human-readable list of permission profiles.
+ * @param {string} [current]
+ * @returns {string}
+ */
+function profilesText(current) {
+  const cur = normalizeProfileName(current || 'balanced') || 'balanced';
+  const lines = ['Permission profiles (set with /permissions profile <name>):'];
+  for (const name of PROFILE_NAMES) {
+    const p = PERMISSION_PROFILES[name];
+    lines.push('  ' + (name === cur ? '*' : ' ') + ' ' + name.padEnd(10) + ' ' + p.description);
+  }
+  lines.push('Current profile: ' + cur + '. Custom config.permission rules and saved session rules override profiles.');
+  return lines.join('\n');
+}
+
 module.exports = {
   PermissionManager, ADMIN_PATTERNS, DANGER_PATTERNS, commandRiskLabel,
   PERMISSION_KEYS, DEFAULT_PERMISSIONS, TOOL_TO_PERMISSION,
+  PERMISSION_PROFILES, PROFILE_NAMES, normalizeProfileName, profilesText,
   expandHome, wildcardToRegExp, matchNode, normPathArg, realpathSafe, ruleKey, splitRuleKey,
 };

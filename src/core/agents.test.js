@@ -9,7 +9,9 @@ import path from "path";
 import { spawnSync } from "child_process";
 
 const CFG_TMP = path.join(os.tmpdir(), "loom-agents-cfg-" + process.pid + "-" + Date.now());
+const AUDIT_TMP = path.join(os.tmpdir(), "loom-agents-audit-" + process.pid + "-" + Date.now() + ".jsonl");
 process.env.LOOM_CONFIG_DIR = CFG_TMP;
+process.env.LOOM_AUDIT_FILE = AUDIT_TMP;
 
 setDefaultTimeout(30000);
 let agents, Session;
@@ -21,7 +23,9 @@ beforeAll(() => {
 
 afterAll(() => {
   try { fs.rmSync(CFG_TMP, { recursive: true, force: true }); } catch {}
+  try { fs.rmSync(AUDIT_TMP, { force: true }); } catch {}
   delete process.env.LOOM_CONFIG_DIR;
+  delete process.env.LOOM_AUDIT_FILE;
 });
 
 test("registry: built-in primaries and subagents with tool filters", () => {
@@ -34,7 +38,7 @@ test("registry: built-in primaries and subagents with tool filters", () => {
   expect(all.scout.mode).toBe("subagent");
   // subagent defaults: everything except delegation (no recursion)
   expect(all.general.tools).toContain("!task");
-  expect(all.explore.tools).toEqual(["read", "glob", "grep", "repo_map", "webfetch", "websearch", "todowrite", "todoread", "skill"]);
+  expect(all.explore.tools).toEqual(["read", "glob", "grep", "repo_map", "semantic_search", "webfetch", "websearch", "todowrite", "todoread", "skill"]);
 });
 
 test("tool patterns: last-match-wins with wildcards and denies", () => {
@@ -68,7 +72,7 @@ test("filterToolDefs: schema list is filtered per agent", async () => {
   const explore = agents.resolveAgent("explore");
   const filtered = agents.filterToolDefs(explore, all);
   const names = filtered.map((d) => d.name).sort();
-  expect(names).toEqual(["glob", "grep", "read", "repo_map", "skill", "todoread", "todowrite", "webfetch", "websearch"]);
+  expect(names).toEqual(["glob", "grep", "read", "repo_map", "semantic_search", "skill", "todoread", "todowrite", "webfetch", "websearch"]);
   const general = agents.resolveAgent("general");
   const gNames = agents.filterToolDefs(general, all).map((d) => d.name);
   expect(gNames).toContain("bash");

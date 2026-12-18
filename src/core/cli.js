@@ -172,6 +172,12 @@ class LoomCLI {
         return this.cmdCompact();
       case 'undo':
         return this.cmdUndo();
+      case 'checkpoint':
+        return this.cmdCheckpoint(args);
+      case 'checkpoints':
+        return this.cmdCheckpoints();
+      case 'rewind':
+        return this.cmdRewind(args);
       case 'reset':
         return this.cmdReset();
       case 'doctor':
@@ -186,6 +192,14 @@ class LoomCLI {
         return this.cmdFormat(args);
       case 'lsp':
         return this.cmdLsp(args);
+      case 'index':
+        return this.cmdIndex(args);
+      case 'github':
+        return this.cmdGithub(args);
+      case 'permissions':
+        return this.cmdPermissions(args);
+      case 'audit':
+        return this.cmdAudit(args);
       case 'graph':
         return this.cmdGraph(args);
       case 'quit':
@@ -212,11 +226,18 @@ class LoomCLI {
   │ /clear       Clear conversation history        │
   │ /compact     Compact conversation              │
   │ /undo        Undo last change                  │
+  │ /checkpoint  Save files + conversation state   │
+  │ /checkpoints List saved checkpoints            │
+  │ /rewind      Rewind files + conversation       │
   │ /reset       Reset entire session              │
   │ /doctor      Run diagnostics                   │
   │ /providers   List all supported providers      │
   │ /format      Manage formatters (file auto-fmt) │
   │ /lsp         Manage LSP servers + diagnostics  │
+  │ /index       Semantic code search / rebuild    │
+  │ /github      Issue→PR / PR review / CI fix     │
+  │ /permissions  Permission profile + rules       │
+  │ /audit        Audit log (tail/export/clear)    │
   │ /exit        Exit Loom Code                    │
   │                                                │
   │ ESC          Interrupt current operation       │
@@ -341,6 +362,64 @@ class LoomCLI {
     }
   }
 
+  cmdCheckpoint(args) {
+    const { createCheckpoint } = require('./checkpoints');
+    const label = args.join(' ').trim() || 'manual checkpoint';
+    const cp = createCheckpoint({
+      label,
+      cwd: process.cwd(),
+      conversationId: this.session.conversationId || null,
+      messages: this.session.messages || [],
+      todos: this.session.todos || [],
+    });
+    console.log('Checkpoint saved: ' + cp.id + ' — ' + (cp.label || '(no label)') + (cp.restoreId ? '' : ' (conversation only)'));
+  }
+
+  cmdCheckpoints() {
+    const { listCheckpoints } = require('./checkpoints');
+    const list = listCheckpoints();
+    if (!list.length) {
+      console.log('No checkpoints for this project yet. A checkpoint is saved before every prompt.');
+      return;
+    }
+    console.log('Checkpoints (newest first):');
+    list.forEach((cp, i) => {
+      const when = new Date(cp.at).toISOString().replace('T', ' ').slice(0, 19);
+      const files = cp.restoreId ? 'files+chat' : 'chat';
+      console.log('  ' + (i + 1) + '. ' + cp.id + '  ' + when + '  [' + files + ']  ' + (cp.label || '(no label)'));
+    });
+    console.log('Use /rewind <number|id|last> to restore files and conversation.');
+  }
+
+  cmdRewind(args) {
+    const { rewindCheckpoint } = require('./checkpoints');
+    const ref = args[0] || 'last';
+    const res = rewindCheckpoint(ref, { cwd: process.cwd() });
+    if (!res.ok) {
+      console.log('Rewind failed: ' + res.error);
+      if (res.checkpoint) {
+        console.log('Tip: use /rewind last, a checkpoint number from /checkpoints, or /rewind ' + res.checkpoint.id);
+      }
+      return;
+    }
+    const cp = res.checkpoint;
+    if (!cp) {
+      console.log('Rewind failed: checkpoint data missing.');
+      return;
+    }
+    this.session.messages = Array.isArray(cp.messages) ? cp.messages.slice() : [];
+    this.session.todos = Array.isArray(cp.todos) ? cp.todos.slice() : [];
+    if (cp.conversationId) this.session.conversationId = cp.conversationId;
+    let line = 'Rewound to checkpoint ' + cp.id + ' (' + (cp.label || 'no label') + ')';
+    if (res.restore) {
+      line += ': ' + res.restore.restored.length + ' files restored';
+      if (res.restore.deleted.length) line += ', ' + res.restore.deleted.length + ' removed';
+      if (res.restore.errors.length) line += ' (' + res.restore.errors.length + ' errors)';
+    }
+    line += '; ' + this.session.messages.length + ' messages restored.';
+    console.log(line);
+  }
+
   async cmdReset() {
     this.session = new Session();
     console.log('Session fully reset.');
@@ -386,6 +465,131 @@ class LoomCLI {
   async cmdLsp(args) {
     const plugin = require('./plugin-cmd');
     console.log(await plugin.lspCmd(args));
+  }
+
+  cmdIndex(args) {
+    const plugin = require('./plugin-cmd');
+    console.log(plugin.indexCmd(args));
+  }
+
+  cmdPermissions(args) {
+    const sess = this.session;
+    const perms = sess.permissions;
+    const { profilesText } = require('./permissions');
+    const sub = String(args[0] || '').toLowerCase();
+
+    if (sub === 'profile') {
+      if (!args[1]) {
+        console.log(profilesText(perms.getProfile()));
+        return;
+      }
+      const res = sess.setPermissionProfile(args[1]);
+      if (!res.ok) {
+        console.log('Error: ' + res.error);
+        return;
+      }
+      console.log(res.changed
+        ? 'Permission profile: ' + res.previous + ' -> ' + res.profile
+        : 'Permission profile: ' + res.profile + ' (unchanged)');
+      if (!res.persisted) {
+        console.log('Warning: could not save permissionProfile to config; active for this session.');
+      }
+      return;
+    }
+    if (sub === 'auto') {
+      const next = !perms.auto;
+      perms.setAuto(next);
+      console.log('Auto-approve permissions: ' + (next ? 'ON' : 'OFF') +
+        (next ? ' (asks are auto-approved, denies still block)' : ''));
+      return;
+    }
+    if (sub === 'reset') {
+      for (const rk of Array.from(perms.sessionRules.keys())) perms.clearRule(rk);
+      console.log('Permission rules cleared.');
+      return;
+    }
+    if (sub && sub !== 'status' && sub !== 'help') {
+      console.log('Usage: /permissions [status | profile <name> | auto | reset]');
+      return;
+    }
+
+    console.log('Permission profile: ' + perms.getProfile() + '   auto-approve: ' + (perms.auto ? 'ON' : 'OFF'));
+    console.log('Audit log: ' + (sess.auditEnabled() ? 'ON' : 'OFF'));
+    console.log('');
+    console.log(profilesText(perms.getProfile()));
+    const rules = perms.sessionRules;
+    if (rules.size) {
+      console.log('\nSaved session rules:');
+      for (const [k, v] of rules) console.log('  ' + k + ' -> ' + v);
+    } else {
+      console.log('\nNo saved session rules.');
+    }
+  }
+
+  cmdAudit(args) {
+    const audit = require('./audit-log');
+    const sess = this.session;
+    const cwd = sess.cwd || process.cwd();
+    const sub = String(args[0] || '').toLowerCase();
+    const status = () => audit.auditHelp(sess.auditEnabled(), audit.auditFile({ cwd }));
+
+    if (!sub || sub === 'status' || sub === 'help') {
+      console.log(status());
+      if (sub !== 'help') {
+        const recent = audit.readAudit({ cwd, limit: 10 });
+        if (recent.length) console.log('\nRecent:\n' + audit.formatAudit(recent));
+      }
+      return;
+    }
+    if (sub === 'tail') {
+      const raw = args[1] === undefined ? 20 : parseInt(args[1], 10);
+      if (!Number.isFinite(raw) || raw <= 0) {
+        console.log('Usage: /audit tail [n]   (default 20, max 200)');
+        return;
+      }
+      const n = Math.min(raw, 200);
+      const entries = audit.readAudit({ cwd, limit: n });
+      console.log(entries.length ? audit.formatAudit(entries) : 'No audit entries yet.');
+      return;
+    }
+    if (sub === 'on' || sub === 'off') {
+      const res = sess.setAuditEnabled(sub === 'on');
+      console.log('Audit logging: ' + (res.enabled ? 'ON' : 'OFF'));
+      if (!res.persisted) console.log('Warning: could not save auditLog to config; active for this session.');
+      return;
+    }
+    if (sub === 'clear') {
+      const res = audit.clearAudit({ cwd });
+      console.log(res.cleared ? 'Audit log cleared: ' + res.file : 'No audit log to clear.');
+      return;
+    }
+    if (sub === 'export') {
+      const res = audit.exportAudit({ cwd, out: args[1] });
+      if (res.error) console.log('Audit export failed: ' + res.error);
+      else console.log('Exported ' + res.exported + ' audit entr' + (res.exported === 1 ? 'y' : 'ies') + ' to ' + res.file);
+      return;
+    }
+    console.log('Usage: /audit [status | tail [n] | on | off | clear | export [path]]');
+  }
+
+  async cmdGithub(args) {
+    const gh = require('./github-workflows');
+    if (!args.length || args[0] === 'help' || args[0] === '--help' || args[0] === '-h') {
+      console.log(gh.githubHelp());
+      return;
+    }
+    const workflow = gh.runGithubWorkflow(args, {
+      cwd: process.cwd(),
+      prepareBranch: args[0].toLowerCase() === 'issue',
+    });
+    if (!workflow.ok) {
+      console.log('GitHub workflow failed: ' + workflow.error);
+      return;
+    }
+    console.log('\n[GitHub] ' + (workflow.title || workflow.type) + (workflow.branch ? ' (branch ' + workflow.branch + ')' : ''));
+    console.log('[Loom is thinking...]');
+    const resp = await this.session.sendUserMessage(workflow.prompt || '');
+    this.printResponse(resp);
   }
 
   async cmdGraph(args) {
@@ -486,8 +690,8 @@ class LoomCLI {
   completer(line) {
     const commands = [
       '/help', '/init', '/memory', '/connect', '/auth', '/model', '/models',
-      '/status', '/clear', '/compact', '/undo', '/reset', '/doctor',
-      '/providers', '/skills', '/mcp', '/format', '/lsp', '/exit'
+      '/status', '/clear', '/compact', '/undo', '/checkpoint', '/checkpoints', '/rewind', '/reset', '/doctor',
+      '/providers', '/skills', '/mcp', '/format', '/lsp', '/index', '/github', '/permissions', '/audit', '/exit'
     ];
     const hits = commands.filter(c => c.startsWith(line));
     return [hits.length ? hits : commands, line];
@@ -541,9 +745,18 @@ function findBun() {
 }
 
 async function main() {
-  const cli = new LoomCLI();
-
   const args = process.argv.slice(2);
+
+  if (args[0] === 'web') {
+    await require('../web/web-server').main(args.slice(1));
+    return;
+  }
+  if (args[0] === 'attach') {
+    await require('../web/attach').main(args.slice(1));
+    return;
+  }
+
+  const cli = new LoomCLI();
 
   const printIdx = args.indexOf('-p');
   const printLongIdx = args.indexOf('--print');
@@ -574,6 +787,8 @@ async function main() {
     console.log('  loom --basic            Use basic line-mode REPL (no TUI)');
     console.log('  loom --auto             Auto-approve permission prompts');
     console.log('  loom acp                ACP server (JSON-RPC over stdio, for editor plugins)');
+    console.log('  loom web                Browser interface (HTTP server, opens the browser)');
+    console.log('  loom attach <url>       Attach the terminal to a running `loom web` server');
     console.log('  loom auth               Sign in to a provider (OAuth or API key)');
     console.log('  loom auth list          List stored credentials');
     console.log('  loom add mcp <spec>     Add an MCP server (same syntax as /mcp add)');

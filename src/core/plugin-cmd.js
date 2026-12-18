@@ -414,7 +414,11 @@ function lspHelp() {
     '  /lsp on                Enable all built-in LSP servers',
     '  /lsp off               Disable LSP',
     '  /lsp check <file>      Run diagnostics on a file',
+    '  /lsp rename <file> <line>:<col> <newName> [--dry-run]   Rename symbol across files',
+    '  /lsp refs <file> <line>:<col>       Find references to a symbol',
+    '  /lsp actions <file> <line>:<col>    List code actions at a position',
     '  /lsp <id> on|off       Toggle one server (typescript, pyright, ...)',
+    '',
     '',
     'When enabled, write/edit append diagnostics to the tool result automatically,',
     'so the agent can fix type/lint errors in the same turn.',
@@ -446,6 +450,36 @@ function lspCmd(args) {
       return 'LSP (' + res.id + ') - ' + errs + ' error(s), ' + warns + ' warning(s)' + stale + ':\n' + lines.join('\n');
     }).catch((e) => 'LSP check failed: ' + (e && e.message ? e.message : e));
   }
+  if (state === 'rename' || state === 'refs' || state === 'references' || state === 'actions' || state === 'code-actions') {
+    const file = args[1];
+    const posArg = args[2] || '';
+    const pos = /^(\d+):(\d+)$/.exec(posArg);
+    if (!file || !pos) {
+      if (state === 'rename') return 'Usage: /lsp rename <file> <line>:<col> <newName> [--dry-run] (line/col are 1-based)';
+      if (state === 'actions' || state === 'code-actions') return 'Usage: /lsp actions <file> <line>:<col> (1-based)';
+      return 'Usage: /lsp refs <file> <line>:<col> (line/col are 1-based)';
+    }
+    const target = require('path').resolve(process.cwd(), file);
+    const line = Math.max(0, Number(pos[1]) - 1);
+    const character = Math.max(0, Number(pos[2]) - 1);
+    if (state === 'rename') {
+      const newName = args[3];
+      if (!newName) return 'Usage: /lsp rename <file> <line>:<col> <newName> [--dry-run]';
+      const dryRun = args.includes('--dry-run');
+      return lsp.renameSymbol(target, line, character, newName, { dryRun, root: process.cwd() })
+        .then((res) => res.ok ? lsp.formatRenameResult(res, process.cwd()) + (res.dryRun ? '\nRe-run without --dry-run to apply.' : '') : 'LSP rename failed: ' + res.error)
+        .catch((e) => 'LSP rename failed: ' + (e && e.message ? e.message : e));
+    }
+    if (state === 'actions' || state === 'code-actions') {
+      return lsp.getCodeActions(target, { start: { line, character }, end: { line, character } })
+        .then((res) => res.ok ? lsp.formatCodeActionsResult(res) : 'LSP code actions failed: ' + res.error)
+        .catch((e) => 'LSP code actions failed: ' + (e && e.message ? e.message : e));
+    }
+    const includeDeclaration = !args.includes('--no-decl');
+    return lsp.findReferences(target, line, character, { includeDeclaration })
+      .then((res) => res.ok ? lsp.formatReferencesResult(res, process.cwd()) : 'LSP references failed: ' + res.error)
+      .catch((e) => 'LSP references failed: ' + (e && e.message ? e.message : e));
+  }
   if (args.length === 2 && /^(on|off)$/.test(args[1])) {
     const id = args[0];
     if (!(id in lsp.DEFAULT_LSP)) {
@@ -458,6 +492,17 @@ function lspCmd(args) {
     return 'LSP server "' + id + '" now ' + (args[1] === 'on' ? 'enabled' : 'disabled') + '.';
   }
   return lsp.statusLines().join('\n') + '\n\n' + lspHelp();
+}
+
+function indexCmd(args) {
+  const semantic = require('./semantic-index');
+  const cwd = process.cwd();
+  const first = String(args[0] || '').toLowerCase();
+  if (!args.length || first === 'status') return semantic.formatIndexStats(cwd);
+  if (first === 'rebuild' || first === '--rebuild' || first === 'index') {
+    return semantic.formatIndexStats(cwd, { force: true });
+  }
+  return semantic.semanticSearch(cwd, args.join(' '), { rebuild: true });
 }
 
 module.exports = {
@@ -485,4 +530,5 @@ module.exports = {
   formatCmd,
   lspHelp,
   lspCmd,
+  indexCmd,
 };

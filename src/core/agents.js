@@ -80,7 +80,7 @@ const BUILTIN_AGENTS = {
   general: {
     id: 'general', name: 'General', mode: 'subagent',
     description: 'General-purpose subagent with the full toolset (except delegation). Use for self-contained implementation tasks, bug fixes, and multi-step work.',
-    tools: ['*', '!task', '!spawn_agents'],
+    tools: ['*', '!task', '!spawn_agents', '!orchestrate'],
     prompt: null,
   },
   explore: {
@@ -111,7 +111,7 @@ const BUILTIN_AGENTS = {
   coder: {
     id: 'coder', name: 'Coder', mode: 'subagent',
     description: 'Implementation specialist: writes and edits code, runs commands, verifies results. Use for well-scoped feature/bugfix packages that can run independently.',
-    tools: ['*', '!task', '!spawn_agents'],
+    tools: ['*', '!task', '!spawn_agents', '!orchestrate'],
     prompt: 'You are the Coder agent. Implement exactly what was delegated — no scope creep. Follow the existing code conventions of the files you touch (imports, naming, JSDoc/typing style). Verify your work (run the relevant tests/typecheck) before reporting. Final report: files changed with line deltas, commands run and their outcomes, and anything left undone.',
   },
   reviewer: {
@@ -184,7 +184,7 @@ function loadAgents() {
     if (!u.description) continue;
     out[id] = normalizeAgent(id, {
       mode: u.mode || 'subagent',
-      tools: u.tools || ['*', '!task'],
+      tools: u.tools || ['*', '!task', '!spawn_agents', '!orchestrate'],
       description: u.description,
       name: u.name,
       model: u.model,

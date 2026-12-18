@@ -2,6 +2,7 @@
 const OpenAI = /** @type {any} */ (require('openai'));
 const { getBaseUrl } = require('../config/settings');
 const { imageDataUrl, fileTextBlock } = require('../core/attachments');
+const { getEffortCapability, resolveEffort } = require('./effort');
 
 function formatContent(m) {
   const atts = Array.isArray(m.attachments) ? m.attachments.filter(Boolean) : [];
@@ -88,19 +89,26 @@ function buildRequest(messages, options, providerId) {
   if (providerId === 'openrouter' || providerId === 'tokenrouter') {
     body.cache_control = true;
   }
-  // Reasoning models (o1/o3/o4/gpt-5, tagged 'reasoning' by the session):
-  // push the effort to "high" so the model reasons deeply on every step —
-  // opencode-style multi-pass thinking. Other reasoning families (DeepSeek
-  // R1, Qwen QwQ, Kimi K2) emit reasoning_content on their own and don't
-  // accept the param, so only the OpenAI effort-capable ids get it. OpenAI
-  // effort models also reject a temperature != 1, so drop it.
-  if (options.reasoning && /^(o1|o3|o4|gpt-5)/.test(String(options.model || ''))) {
-    body.reasoning_effort = 'high';
-    // Reasoning models reject max_tokens; the limit moves to
-    // max_completion_tokens unchanged.
+  // Reasoning models (o1/o3/o4/gpt-5+, tagged 'reasoning' by the session):
+  // send the configured effort, clamped to what this model accepts. With no
+  // effort option, keep the legacy high default for direct callers; the
+  // session passes an explicit 'default' to leave it to the model instead.
+  // OpenAI effort models reject a temperature != 1 and max_tokens, so drop
+  // temperature and move the limit to max_completion_tokens. Other reasoning
+  // families (DeepSeek R1, Qwen QwQ, Kimi K2) emit reasoning_content on their
+  // own and don't accept the param unless mapped below.
+  const providerKey = providerId || 'openai';
+  const cap = getEffortCapability(providerKey, options.model);
+  const fallbackLevel = options.effort === undefined ? (options.reasoning ? 'high' : 'default') : options.effort;
+  const effort = resolveEffort(providerKey, options.model, fallbackLevel);
+  if (cap && cap.family === 'openai' && (options.reasoning || effort.wire)) {
+    if (effort.wire) body.reasoning_effort = effort.wire;
     body.max_completion_tokens = body.max_tokens;
     delete body.max_tokens;
     delete body.temperature;
+  }
+  if (cap && cap.family === 'deepseek' && effort.wire) {
+    body.reasoning_effort = effort.wire;
   }
   return body;
 }

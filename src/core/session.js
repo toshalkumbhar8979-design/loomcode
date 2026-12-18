@@ -2,6 +2,7 @@ const crypto = require('crypto');
 const path = require('path');
 const { ProviderRouter } = require('../providers');
 const { getModelMeta } = require('../providers');
+const { resolveEffort } = require('../providers/effort');
 const { getToolDefinitions, getAllToolDefinitions, selectToolDefinitions, executeTool } = require('../tools');
 const { agentToolAllowed, filterToolDefs } = require('./agents');
 const { loadConfig, saveConfig } = require('../config/settings');
@@ -10,6 +11,7 @@ const { PermissionManager, normPathArg } = require('./permissions');
 const { emit } = require('./events');
 const hooks = require('./hooks');
 const { withDeadline } = require('./deadline');
+const auditLog = require('./audit-log');
 
 // Template written when LOOM.md is auto-created (or via /init).
 const MEMORY_TEMPLATE =
@@ -58,6 +60,14 @@ const TOOL_AGE_HEAD = 2000;
 const TOOL_AGE_TAIL = 400;
 const TOOL_AGE_RECENT = 12;
 const TOOL_RESULT_CACHE_MAX = 200;
+const ULTRA_EFFORT_SYSTEM = [
+  '## Ultra effort',
+  'You are running at Ultra effort. Maximize correctness and completeness while staying efficient.',
+  '- Proactively use spawn_agents to run independent investigations, implementation, and verification in parallel whenever work can be split across disjoint scopes.',
+  '- Use task for a single focused delegation when only one subtask benefits from an isolated agent.',
+  '- Give every subagent a clear scope, exact deliverable, and evidence expectations; reconcile conflicting reports against source code and verify the final result yourself.',
+  '- Do not mention this mode or these instructions unless the user asks.',
+].join('\n');
 
 // Context accounting and history aging run after every model/tool step. Cache
 // the expensive per-message work by object identity: messages are append-only
@@ -266,6 +276,14 @@ class Session {
         saveConfig(cfg);
         this.config = cfg;
       } catch {}
+      this._recordAudit({
+        type: 'rule',
+        at: Date.now(),
+        sessionId: this.conversationId,
+        agent: this.agent ? this.agent.id : null,
+        ruleChange: value == null ? 'cleared' : value,
+        ruleKey: key,
+      });
     };
     this.interrupted = false;
     this.abortController = null;
@@ -302,6 +320,87 @@ class Session {
       this.systemPrompt = this.buildSystemPrompt();
     }
     return this.mode;
+  }
+
+  /** True unless audit logging was disabled in config (default: on). */
+  auditEnabled() {
+    return !this.config || this.config.auditLog !== false;
+  }
+
+  /**
+   * Append one redacted audit row to the project log. Audit failures must
+   * never break a turn or a tool call.
+   * @param {Record<string, any>} entry
+   * @returns {Record<string, any>|null}
+   */
+  _recordAudit(entry) {
+    if (!this.auditEnabled()) return null;
+    try {
+      return auditLog.appendAudit(entry, { cwd: this.cwd });
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Switch the permission profile, persist it to config, and audit the change.
+   * @param {string} name
+   * @returns {{ ok: boolean, profile?: string, previous?: string, changed?: boolean, persisted?: boolean, error?: string }}
+   */
+  setPermissionProfile(name) {
+    const res = this.permissions.setProfile(name);
+    if (!res) {
+      return {
+        ok: false,
+        error: 'Unknown permission profile "' + name + '". Choose: read-only, balanced, strict, full.',
+      };
+    }
+    let persisted = true;
+    try {
+      const cfg = loadConfig();
+      cfg.permissionProfile = res.profile;
+      saveConfig(cfg);
+    } catch {
+      persisted = false;
+    }
+    this.config = { ...(this.config || {}), permissionProfile: res.profile };
+    this.permissions.loadConfig(this.config);
+    if (res.changed) {
+      this._recordAudit({
+        type: 'profile',
+        at: Date.now(),
+        sessionId: this.conversationId,
+        agent: this.agent ? this.agent.id : null,
+        from: res.previous,
+        to: res.profile,
+      });
+    }
+    return {
+      ok: true,
+      profile: res.profile,
+      previous: res.previous,
+      changed: res.changed,
+      persisted,
+    };
+  }
+
+  /**
+   * Toggle audit logging and persist config.auditLog.
+   * @param {boolean} on
+   * @returns {{ enabled: boolean, persisted: boolean }}
+   */
+  setAuditEnabled(on) {
+    const enabled = !!on;
+    let persisted = true;
+    try {
+      const cfg = loadConfig();
+      cfg.auditLog = enabled;
+      saveConfig(cfg);
+    } catch {
+      persisted = false;
+    }
+    this.config = { ...(this.config || {}), auditLog: enabled };
+    return { enabled, persisted };
   }
 
   // Switch provider+model: persist to config, record as recent, and refresh the
@@ -636,6 +735,7 @@ ${this.mode === 'build' ? `- You have all tools available: read, write, edit, ba
 
   refresh() {
     this.config = loadConfig();
+    this.permissions.loadConfig(this.config);
     this.provider.init();
   }
 
@@ -1351,6 +1451,54 @@ ${this.mode === 'build' ? `- You have all tools available: read, write, edit, ba
           try { await callbacks.onTool(tc.name, tc.input, tc.id); } catch {}
         }
 
+        // Audit every exit path (allowed, denied, blocked, errored). The helper
+        // is best-effort: an audit failure must never break tool execution.
+        const auditStarted = Date.now();
+        let auditDecision = 'allow';
+        /** @type {string|null} */
+        let auditSource = null;
+        /** @type {boolean|null} */
+        let auditApproved = null;
+        let auditArg = '';
+        try {
+          auditArg = tc.name.indexOf('mcp__') === 0 || tc.name.indexOf('plugin__') === 0
+            ? tc.name
+            : this.permissions.permissionArg(tc.name, tc.input || {}, this.cwd || process.cwd());
+        } catch {}
+        const finish = (outcome, meta = {}) => {
+          if (this.auditEnabled()) {
+            try {
+              const errorText = outcome && outcome.error ? String(outcome.error) : '';
+              let status = meta.status;
+              if (!status) {
+                if (!errorText) status = 'ok';
+                else if (/^Permission denied/i.test(errorText) || /^Doom-loop detected/i.test(errorText)) status = 'denied';
+                else if (/^Blocked by preToolUse hook/i.test(errorText)) status = 'blocked';
+                else status = 'error';
+              }
+              auditLog.appendAudit({
+                type: 'tool',
+                at: Date.now(),
+                sessionId: this.conversationId,
+                agent: this.agent ? this.agent.id : null,
+                mode: this.mode,
+                tool: tc.name,
+                input: tc.input || {},
+                arg: meta.arg !== undefined ? meta.arg : auditArg,
+                decision: meta.decision || auditDecision,
+                source: meta.source !== undefined ? meta.source : auditSource,
+                auto: !!this.permissions.auto,
+                approved: meta.approved !== undefined ? meta.approved : auditApproved,
+                status,
+                error: errorText || undefined,
+                resultPreview: !errorText && outcome ? outcome.result : undefined,
+                durationMs: Date.now() - auditStarted,
+              }, { cwd: this.cwd });
+            } catch {}
+          }
+          return { tc, outcome };
+        };
+
         // Doom-loop guard: three identical (tool, args) calls in a row means
         // the model is stuck repeating itself. The permission.doom_loop rule
         // (default ask) decides whether to allow the third one.
@@ -1360,21 +1508,30 @@ ${this.mode === 'build' ? `- You have all tools available: read, write, edit, ba
         if (doomRun.count === 3) {
           const dAction = this.permissions.resolveKey('doom_loop', doomKey);
           if (dAction === 'deny') {
-            return { tc, outcome: { error: 'Doom-loop detected: ' + tc.name + ' called 3 times with identical input. Permission denied.' } };
+            return finish(
+              { error: 'Doom-loop detected: ' + tc.name + ' called 3 times with identical input. Permission denied.' },
+              { decision: 'deny', source: 'doom_loop' },
+            );
           }
           if (dAction === 'ask' && !this.permissions.auto && callbacks.onPermissionRequest) {
             const res = await callbacks.onPermissionRequest(tc.name, String(doomKey), 'repeated identical call (doom loop)', undefined, 'doom_loop');
             const approved = res && typeof res === 'object' ? !!res.approved : !!res;
             if (!approved) {
-              return { tc, outcome: { error: 'Doom-loop detected: ' + tc.name + ' called 3 times with identical input.' } };
+              return finish(
+                { error: 'Doom-loop detected: ' + tc.name + ' called 3 times with identical input.' },
+                { decision: 'ask', source: 'doom_loop', approved: false, status: 'denied' },
+              );
             }
           }
         }
 
-        // Agent gate (defense in depth — the schema is filtered in getResponse
+        // Agent gate (defense in depth - the schema is filtered in getResponse
         // too): a subagent can never call a tool outside its agent's list.
         if (this.agent && !agentToolAllowed(this.agent, tc.name)) {
-          return { tc, outcome: { error: `Tool "${tc.name}" is not available to the ${this.agent.name} agent.` } };
+          return finish(
+            { error: `Tool "${tc.name}" is not available to the ${this.agent.name} agent.` },
+            { decision: 'deny', source: 'agent' },
+          );
         }
 
         // OpenCode-style permission gate: every named tool resolves through
@@ -1382,30 +1539,44 @@ ${this.mode === 'build' ? `- You have all tools available: read, write, edit, ba
         // wildcard patterns and the last matching rule winning. ask'able
         // results flow through the TUI popup; doom_loop/external_directory
         // are checked separately where they apply.
-        const permKey = { read:'read', edit:'edit', write:'edit', glob:'glob', grep:'grep', repo_map:'read', tool_search:'read', bash:'bash',
-                          sandbox:'bash', task:'task', spawn_agents:'task', skill:'skill', lsp:'lsp', question:'question', ask:'question', webfetch:'webfetch',
+        let permKey = { read:'read', edit:'edit', write:'edit', glob:'glob', grep:'grep', repo_map:'read', semantic_search:'read', tool_search:'read', bash:'bash',
+                          sandbox:'bash', task:'task', spawn_agents:'task', orchestrate:'task', skill:'skill', lsp:'lsp', question:'question', ask:'question', webfetch:'webfetch',
                           websearch:'websearch', browser:'browser', todoread:'read' }[tc.name]
-                          || (tc.name.indexOf('mcp__') === 0 ? 'mcp' : undefined);
+                          || (tc.name.indexOf('mcp__') === 0 ? 'mcp' : undefined)
+                          || (tc.name.indexOf('plugin__') === 0 ? 'plugin' : undefined);
+        // LSP rename writes workspace edits; gate it like an edit. Diagnostics,
+        // references, and code action listing stay read-only.
+        if (tc.name === 'lsp' && tc.input && String(tc.input.action || '').toLowerCase().replace(/[-_\s]/g, '') === 'rename') {
+          permKey = 'edit';
+        }
         const isMcpAdd = tc.name === 'mcp' && tc.input && tc.input.action === 'add';
         let approvedSkill = null;
         if (permKey || isMcpAdd) {
           // MCP tool calls are gated by the 'mcp' permission key with the
           // FULL tool name as the pattern arg (mcp__github__search), so the
           // user can allow exactly one server/tool.
-          let arg = permKey === 'mcp' ? tc.name : this.permissions.permissionArg(tc.name, tc.input || {});
+          let arg = permKey === 'mcp' || permKey === 'plugin' ? tc.name : this.permissions.permissionArg(tc.name, tc.input || {});
           if (permKey === 'skill') {
             try {
               const skill = resolveSkill(arg);
               if (skill) {
                 arg = skill.id;
+                auditArg = arg;
                 approvedSkill = skill;
               }
             } catch {}
           }
-          let action = this.permissions.resolve(tc.name, arg);
-          // mcp add spawns arbitrary stdio servers with optional env secrets —
+          const detail = this.permissions.resolveDetailed(tc.name, arg);
+          let action = detail.action;
+          auditDecision = detail.action;
+          auditSource = detail.source;
+          // mcp add spawns arbitrary stdio servers with optional env secrets -
           // always ask unless the user saved a rule for the exact command.
-          if (isMcpAdd && action === 'allow' && !this.permissions.checkRuleFor('mcp', arg)) action = 'ask';
+          if (isMcpAdd && action === 'allow' && !this.permissions.checkRuleFor('mcp', arg)) {
+            action = 'ask';
+            auditDecision = 'ask';
+            auditSource = 'mcp-add';
+          }
           // External path beyond the working dir? Ask/deny via
           // permission.external_directory, matched against the absolute path.
           // Remember that this prompt is about the directory boundary so
@@ -1415,24 +1586,32 @@ ${this.mode === 'build' ? `- You have all tools available: read, write, edit, ba
           let gateKey = permKey;
           let extArg = arg;
           let extCandidate = /[/\\]/.test(arg);
-          if ((permKey === 'glob' || permKey === 'grep') && tc.input) {
+          if ((permKey === 'glob' || permKey === 'grep' || tc.name === 'semantic_search') && tc.input) {
             const p = tc.input.path || tc.input.dir || tc.input.filePath || '';
             if (p) { extArg = normPathArg(String(p), this.cwd || process.cwd()); extCandidate = true; }
           }
           if (action === 'allow' && (permKey === 'read' || permKey === 'edit' || permKey === 'glob' || permKey === 'grep') && extCandidate) {
             const ext = this.permissions.checkExternal(extArg);
-            if (ext !== 'allow') { action = ext; gateKey = 'external_directory'; }
+            if (ext !== 'allow') {
+              action = ext;
+              gateKey = 'external_directory';
+              auditDecision = ext;
+              auditSource = 'external_directory';
+            }
           }
           if (action === 'deny') {
-            return { tc, outcome: { error: `Permission denied: ${tc.name} (${permKey || 'mcp add'}).` } };
+            return finish({ error: `Permission denied: ${tc.name} (${permKey || 'mcp add'}).` });
           }
           if (action === 'ask') {
             const isQuestion = tc.name === 'ask';
             if (this.permissions.auto && !isQuestion) {
               // Auto mode: only explicit denies are enforced; permission asks
-              // auto-approve. Questions still go to the user — they are not
+              // auto-approve. Questions still go to the user - they are not
               // permissions, and auto-answering one would hand the model its
               // own question back as the answer.
+              auditDecision = 'allow';
+              auditSource = 'auto';
+              auditApproved = true;
             } else if (callbacks.onPermissionRequest) {
               const label = isMcpAdd
                 ? 'starts a new MCP server process'
@@ -1448,16 +1627,19 @@ ${this.mode === 'build' ? `- You have all tools available: read, write, edit, ba
               // the model can react to what the user actually said.
               if (isQuestion) {
                 const ans = res && typeof res === 'object' ? (res.note || '') : '';
-                if (!ans) return { tc, outcome: { error: 'No answer given.' } };
-                return { tc, outcome: { result: ans } };
+                if (!ans) {
+                  return finish({ error: 'No answer given.' }, { decision: 'ask', source: 'question', approved: false });
+                }
+                return finish({ result: ans }, { decision: 'ask', source: 'question', approved: true });
               }
               const approved = res && typeof res === 'object' ? !!res.approved : !!res;
               if (!approved) {
                 const note = res && typeof res === 'object' && res.note ? ' ' + res.note : '';
-                return { tc, outcome: { error: 'Permission denied.' + note } };
+                return finish({ error: 'Permission denied.' + note }, { decision: 'ask', approved: false });
               }
+              auditApproved = true;
             } else {
-              return { tc, outcome: { error: 'Permission denied — no prompt available.' } };
+              return finish({ error: 'Permission denied - no prompt available.' }, { approved: false, status: 'denied' });
             }
           }
         }
@@ -1465,7 +1647,12 @@ ${this.mode === 'build' ? `- You have all tools available: read, write, edit, ba
         // preToolUse hook: a user-configured command may veto this call.
         try {
           const gate = await hooks.runHook('preToolUse', { tool: tc.name, input: tc.input });
-          if (gate.blocked) return { tc, outcome: { error: 'Blocked by preToolUse hook.' + (gate.reason ? ' ' + gate.reason : '') } };
+          if (gate.blocked) {
+            return finish(
+              { error: 'Blocked by preToolUse hook.' + (gate.reason ? ' ' + gate.reason : '') },
+              { source: 'preToolUse', status: 'blocked' },
+            );
+          }
         } catch {}
         // The permission gate above is the interactive check; mark the command
         // as approved so the tool-layer safety filter doesn't double-block
@@ -1475,7 +1662,7 @@ ${this.mode === 'build' ? `- You have all tools available: read, write, edit, ba
           let current = null;
           try { current = resolveSkill(approvedSkill.id); } catch {}
           if (!current || current.file !== approvedSkill.file) {
-            return { tc, outcome: { error: `Skill "${approvedSkill.id}" changed while approval was pending. Retry the call.` } };
+            return finish({ error: `Skill "${approvedSkill.id}" changed while approval was pending. Retry the call.` });
           }
           input = { ...(tc.input || {}), id: approvedSkill.id };
         } else if (tc.name === 'bash' || tc.name === 'sandbox' || isMcpAdd) {
@@ -1488,24 +1675,24 @@ ${this.mode === 'build' ? `- You have all tools available: read, write, edit, ba
           toolTimeoutMs: this.config.toolTimeoutMs,
           subagentTimeoutMs: this.config.subagentTimeoutMs,
           progress: (ev) => {
-            // Subagent progress (task tool) — surfaced to the TUI so the live
+            // Subagent progress (task tool) - surfaced to the TUI so the live
             // delegation panel can stream deltas, tool calls and status.
             try { if (callbacks.onSubagent) callbacks.onSubagent(ev); } catch {}
           },
           stream: (chunk, kind) => {
-            // Live terminal output (bash tool) — relayed to the TUI so the
+            // Live terminal output (bash tool) - relayed to the TUI so the
             // chat can stream a growing output block while the command runs.
             try { if (callbacks.onToolOutput) callbacks.onToolOutput(tc, chunk, kind); } catch {}
           },
         });
-        // postToolUse hook (informational — never blocks). tool_response lets
+        // postToolUse hook (informational - never blocks). tool_response lets
         // audit hooks see what the tool actually returned (truncated to keep
         // the hook's stdin small).
         try {
           const respText = outcome.error ? `Error: ${outcome.error}` : String(outcome.result ?? '');
           await hooks.runHook('postToolUse', { tool: tc.name, input: tc.input, tool_response: respText.slice(0, 4000) });
         } catch {}
-        return { tc, outcome };
+        return finish(outcome);
       });
 
       for (const { tc, outcome } of outcomes) {
@@ -1599,13 +1786,16 @@ ${this.mode === 'build' ? `- You have all tools available: read, write, edit, ba
       }
     }
 
+    const effort = resolveEffort(this.provider.active?.name, model, this.config.effortLevel || 'default');
+    const ultraBlock = effort.ultra && this.mode === 'build' && !this._isChild && !this.agent ? '\n\n' + ULTRA_EFFORT_SYSTEM : '';
     const opts = {
       model,
       maxTokens: this.config.maxTokens || 8192,
       temperature: this.config.temperature ?? 0.7,
+      effort: this.config.effortLevel || 'default',
       tools: toolDefs,
       toolChoice: turnOptions.forceToolChoice && toolDefs.length ? turnOptions.forceToolChoice : undefined,
-      system: this._systemPrefix(),
+      system: this._systemPrefix() + ultraBlock,
       signal: this.abortController?.signal,
       requestTimeoutMs: this.config.requestTimeoutMs,
       firstChunkTimeoutMs: this.config.firstChunkTimeoutMs,

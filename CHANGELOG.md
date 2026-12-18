@@ -4,6 +4,89 @@ All notable changes to **Loom Code** are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.9.0] - 2026-12-19
+
+### Added
+- **Unified checkpoints and rewind.** `/checkpoint [label]` saves a project's
+  working tree and conversation state together, `/checkpoints` lists them
+  newest first, and `/rewind [number|id|last]` restores files plus transcript,
+  todos, and UI state. Checkpoints are capped at 20 in
+  `~/.loom/checkpoints.json` and pair a file restore point with bounded
+  conversation snapshots.
+- **Reasoning effort controls.** Picking a capable model now opens an effort
+  picker (`default`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`) and
+  `/effort [level]` changes or opens it later, persisted as
+  `config.effortLevel`. Model-specific capability matrices and clamping cover
+  Anthropic (adaptive thinking on 4.6+/5.x, legacy budgets on older models),
+  OpenAI/Codex (`reasoning_effort` / `reasoning.effort`, with `ultra` mapping
+  to `max`), and DeepSeek (provider-scoped `reasoning_effort`, `xhigh` →
+  `high`). `ultra` adds proactive `spawn_agents`/`task` delegation guidance for
+  Build-mode parent sessions only.
+- **GitHub workflows.** `/github issue <n|url>`, `/github pr <n|url>`, and
+  `/github ci [run-id]` fetch issues/PR diffs/failed workflow logs through an
+  authenticated `gh` CLI, prepare issue branches (`loom/issue-<n>`), and
+  dispatch structured prompts to the coder/reviewer agents. Runner calls are
+  injectable for offline tests.
+- **Offline semantic search.** `semantic-index.js` builds a deterministic
+  sparse TF-IDF index with overlapping line chunks, identifier-aware tokens,
+  canonical concept mapping, mtime/size incremental updates, corrupt-cache
+  recovery, and a 2,000-file/24,000-chunk budget cached at
+  `.loom/semantic-index.json`. Exposed via `/index` and the `semantic_search`
+  tool.
+- **LSP refactor tools.** The LSP client now supports initialize capabilities,
+  request timeouts, stale diagnostics detection, 1-based `/lsp check`, and
+  multi-file `rename`, `refs`, and `actions` with UTF-16/CRLF-safe edits,
+  overlap protection, workspace edits, dry runs, and formatter helpers; the
+  `lsp` tool exposes the same operations to agents.
+- **Permission profiles and audit logging.** Four profiles (`read-only`,
+  `balanced`, `strict`, `full`) with aliases set baseline permission trees
+  beneath config/session/agent overrides. `/permissions profile <name>`,
+  status, auto, and reset manage them from CLI/TUI. An opt-out audit log
+  (`auditLog`, default on) appends redacted, bounded JSONL events to
+  `<cwd>/.loom/audit.jsonl` (rotating to `.1` at 2 MB) for tool decisions,
+  permission/profile changes, and saved rules; `/audit` supports
+  status/tail/on/off/clear/export and `LOOM_AUDIT_FILE` overrides the path.
+- **Plugin system.** Directories under `~/.loom/plugins` and
+  `.loom/plugins` (project overrides global) can provide `plugin.json` (or
+  `package.json#loom` / `index.js`) entry modules with tools namespaced as
+  `plugin__<id>__<tool>` (gated by `plugin` permission), in-process and
+  command hooks, and plugin MCP servers merged beneath user `mcp.json` entries.
+  Configured shell hooks now accept arrays of commands.
+- **Multi-agent orchestration.** A bounded coder/reviewer fix loop and parallel
+  specialist reviews (injectable runners) parse severity-tagged findings,
+  enforce approval/usage limits, and surface via the `orchestrate` tool;
+  subagent defaults exclude `orchestrate` to prevent recursive delegation.
+- **Browser UI and terminal attach.** `loom web` serves the shared-session web
+  app (SSE streaming, session browse/resume, password auth, mDNS, CORS), and
+  `loom attach <url>` runs a line-mode client against a running server. The
+  browser UI is a self-contained, zero-build single page with a responsive
+  thread rail, search, streaming Markdown/tool/reasoning rendering,
+  Build/Plan/Chat modes, light/dark themes, and sign-out support. `loom graph
+  open` uses the same visual system with theme switching, type filters, node
+  search, and an inspector. See `docs/web.md`; `src/web` files are included in
+  the package.
+- **New slash commands.** Added `/checkpoint`, `/checkpoints`, `/rewind`,
+  `/github`, `/index`, `/lsp`, `/audit`, and `/effort` (57 total in the picker),
+  with TUI/CLI completion, help, and `/permissions` profile support.
+
+### Fixed
+- **Restore-point file override is late-bound.** `restore.js` now resolves
+  `LOOM_RESTORE_FILE` on each access instead of at module load, so test
+  isolation and runtime environment overrides cannot be defeated by a cached
+  module path.
+- **Audit rule formatting.** `formatAudit` now reads the saved `ruleChange`
+  field so rule events show the actual transition instead of `changed`.
+
+### Tests
+- Added unit coverage for audit log/redaction/rotation, permission profiles,
+  checkpoints, GitHub workflow runner paths, orchestration loops, plugin
+  loading/hooks/MCP merging, semantic indexing, LSP refactors, reasoning
+  effort capabilities/request wiring, and web server/UI endpoints; session
+  tests cover persisted profile/audit state, effort/ultra guidance scoping, and
+  every tool-loop decision path.
+- 55 interactive TUI tests, 519 unit tests (2 skipped) across 46 files, and the
+  9-scenario offline harness pass.
+
 ## [1.8.7] - 2026-12-14
 
 ### Fixed

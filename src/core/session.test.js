@@ -9,6 +9,8 @@ import path from "path";
 
 const USAGE_TMP = path.join(os.tmpdir(), "loom-session-" + process.pid + "-" + Date.now() + ".json");
 process.env.LOOM_USAGE_FILE = USAGE_TMP;
+const AUDIT_TMP = path.join(os.tmpdir(), "loom-session-audit-" + process.pid + "-" + Date.now() + ".jsonl");
+process.env.LOOM_AUDIT_FILE = AUDIT_TMP;
 // Hermetic config: never read the developer's real ~/.loom (its provider —
 // possibly a dynamic models.dev one — isn't merged under the test process's
 // registry state, which made every `new Session()` throw "Unknown provider").
@@ -28,6 +30,7 @@ beforeAll(() => {
 
 afterAll(() => {
   try { fs.rmSync(USAGE_TMP, { force: true }); } catch {}
+  try { fs.rmSync(AUDIT_TMP, { force: true }); } catch {}
   try { fs.rmSync(CFG_TMP, { recursive: true, force: true }); } catch {}
   delete process.env.LOOM_CONFIG_DIR;
   for (const k of Object.keys(savedEnv)) {
@@ -1127,5 +1130,201 @@ test("runTurn: changed files are not deduped", async () => {
     expect(String(rows[1].content)).not.toContain("unchanged");
   } finally {
     fs.rmSync(target, { force: true });
+  }
+});
+
+// Permission profiles + audit logging
+
+test("permission profiles: setPermissionProfile persists, gates tools, and audits the change", () => {
+  const audit = require("./audit-log.js");
+  const { loadConfig } = require("../config/settings");
+  const s = freshSession();
+  s.config = { ...s.config, auditLog: true };
+  audit.clearAudit({ file: process.env.LOOM_AUDIT_FILE });
+  const original = s.permissions.getProfile();
+  try {
+    expect(original).toBe("balanced");
+    const res = s.setPermissionProfile("read-only");
+    expect(res).toMatchObject({ ok: true, profile: "read-only", previous: "balanced", changed: true, persisted: true });
+    expect(s.permissions.getProfile()).toBe("read-only");
+    expect(s.permissions.resolve("bash", "ls")).toBe("deny");
+    expect(s.permissions.resolve("read", "src/app.js")).toBe("allow");
+    expect(loadConfig().permissionProfile).toBe("read-only");
+
+    const again = s.setPermissionProfile("readonly");
+    expect(again).toMatchObject({ ok: true, profile: "read-only", changed: false });
+    const bad = s.setPermissionProfile("nope");
+    expect(bad.ok).toBe(false);
+    expect(bad.error).toContain("Unknown permission profile");
+    expect(s.permissions.getProfile()).toBe("read-only");
+
+    const entries = audit.readAudit({ file: process.env.LOOM_AUDIT_FILE })
+      .filter((e) => e.type === "profile" && e.sessionId === s.conversationId);
+    expect(entries).toHaveLength(1);
+    expect(entries[0]).toMatchObject({ from: "balanced", to: "read-only" });
+  } finally {
+    s.setPermissionProfile(original);
+    audit.clearAudit({ file: process.env.LOOM_AUDIT_FILE });
+  }
+});
+
+test("setAuditEnabled persists and suppresses tool audit rows when off", async () => {
+  const audit = require("./audit-log.js");
+  const { loadConfig } = require("../config/settings");
+  const s = freshSession();
+  s.config = { ...s.config, auditLog: true };
+  audit.clearAudit({ file: process.env.LOOM_AUDIT_FILE });
+  try {
+    const off = s.setAuditEnabled(false);
+    expect(off).toEqual({ enabled: false, persisted: true });
+    expect(s.auditEnabled()).toBe(false);
+    expect(loadConfig().auditLog).toBe(false);
+
+    let calls = 0;
+    s.getResponse = async () => {
+      calls++;
+      if (calls === 1) return { type: "assistant", content: "", toolCalls: [{ id: "t1", name: "todowrite", input: { todos: [{ content: "quiet", status: "pending" }] } }] };
+      return { type: "assistant", content: "done", toolCalls: [] };
+    };
+    await s.runTurn({});
+    expect(audit.readAudit({ file: process.env.LOOM_AUDIT_FILE, sessionId: s.conversationId })).toEqual([]);
+
+    const on = s.setAuditEnabled(true);
+    expect(on).toEqual({ enabled: true, persisted: true });
+    expect(s.auditEnabled()).toBe(true);
+    expect(loadConfig().auditLog).toBe(true);
+  } finally {
+    s.setAuditEnabled(true);
+    audit.clearAudit({ file: process.env.LOOM_AUDIT_FILE });
+  }
+});
+
+test("runTurn records audit rows for allowed and denied tools", async () => {
+  const audit = require("./audit-log.js");
+  audit.clearAudit({ file: process.env.LOOM_AUDIT_FILE });
+  try {
+    const s = freshSession();
+    s.config = { ...s.config, auditLog: true };
+    let calls = 0;
+    s.getResponse = async () => {
+      calls++;
+      if (calls === 1) return { type: "assistant", content: "", toolCalls: [{ id: "t1", name: "todowrite", input: { todos: [{ content: "audit task", status: "pending" }] } }] };
+      return { type: "assistant", content: "done", toolCalls: [] };
+    };
+    const res = await s.runTurn({});
+    expect(res.type).toBe("text");
+    const allowed = audit.readAudit({ file: process.env.LOOM_AUDIT_FILE, sessionId: s.conversationId })
+      .filter((e) => e.type === "tool" && e.tool === "todowrite");
+    expect(allowed).toHaveLength(1);
+    expect(allowed[0]).toMatchObject({ decision: "allow", status: "ok", mode: "build", auto: false, tool: "todowrite" });
+    expect(allowed[0].sessionId).toBe(s.conversationId);
+    expect(allowed[0].input.todos[0].content).toBe("audit task");
+    expect(typeof allowed[0].durationMs).toBe("number");
+
+    const s2 = freshSession();
+    s2.config = { ...s2.config, auditLog: true };
+    s2.permissions.loadConfig({ ...s2.config, permission: { bash: "ask" } });
+    calls = 0;
+    s2.getResponse = async () => {
+      calls++;
+      if (calls === 1) return { type: "assistant", content: "", toolCalls: [{ id: "b1", name: "bash", input: { command: "echo hi" } }] };
+      return { type: "assistant", content: "done", toolCalls: [] };
+    };
+    const res2 = await s2.runTurn({ onPermissionRequest: async () => false });
+    expect(res2.type).toBe("text");
+    const denied = audit.readAudit({ file: process.env.LOOM_AUDIT_FILE, sessionId: s2.conversationId })
+      .filter((e) => e.type === "tool" && e.tool === "bash");
+    expect(denied).toHaveLength(1);
+    expect(denied[0]).toMatchObject({
+      decision: "ask",
+      approved: false,
+      status: "denied",
+      source: "config",
+      tool: "bash",
+    });
+    expect(denied[0].error).toContain("Permission denied");
+    expect(denied[0].input.command).toBe("echo hi");
+  } finally {
+    audit.clearAudit({ file: process.env.LOOM_AUDIT_FILE });
+  }
+});
+
+test("saved-rule changes are persisted and audited as rule events", () => {
+  const audit = require("./audit-log.js");
+  const { loadConfig } = require("../config/settings");
+  const s = freshSession();
+  s.config = { ...s.config, auditLog: true };
+  audit.clearAudit({ file: process.env.LOOM_AUDIT_FILE });
+  const key = s.permissions.setRuleFor("bash", "echo audit-rule", "allow", true);
+  try {
+    const entries = audit.readAudit({ file: process.env.LOOM_AUDIT_FILE, sessionId: s.conversationId })
+      .filter((e) => e.type === "rule");
+    expect(entries).toHaveLength(1);
+    expect(entries[0]).toMatchObject({ ruleKey: key, ruleChange: "allow" });
+    expect(audit.formatAudit([entries[0]])).toContain("allow  " + key);
+    expect(loadConfig().permissionRules[key]).toBe("allow");
+  } finally {
+    s.permissions.clearRule(key);
+    audit.clearAudit({ file: process.env.LOOM_AUDIT_FILE });
+  }
+});
+
+test("getResponse: passes effort and adds ultra guidance only for build parents", async () => {
+  const s = freshSession();
+  const providerName = "openai";
+  const prevProvider = s.provider.providers[providerName];
+  const prevActive = s.provider.active;
+  const seen = [];
+  s.provider.active = { name: providerName };
+  s.provider.providers[providerName] = {
+    chat: async (_wire, opts) => {
+      seen.push(opts);
+      return { content: "ok", toolCalls: [], usage: {} };
+    },
+  };
+  s.config = {
+    ...s.config,
+    provider: providerName,
+    model: { ...(s.config.model || {}), [providerName]: "gpt-6-sol" },
+    effortLevel: "ultra",
+    thinkLevel: "off",
+    budgetLevel: "auto",
+  };
+  try {
+    s.setMode("build");
+    await s.getResponse({}, {});
+    expect(seen[0].effort).toBe("ultra");
+    expect(seen[0].system).toContain("## Ultra effort");
+    expect(seen[0].system).toContain("spawn_agents");
+
+    s.setMode("plan");
+    await s.getResponse({}, {});
+    expect(seen[1].effort).toBe("ultra");
+    expect(seen[1].system).not.toContain("## Ultra effort");
+
+    s.setMode("build");
+    s._isChild = true;
+    await s.getResponse({}, {});
+    expect(seen[2].effort).toBe("ultra");
+    expect(seen[2].system).not.toContain("## Ultra effort");
+    s._isChild = false;
+
+    s.agent = { id: "explore", name: "Explore", mode: "subagent", tools: ["read"] };
+    await s.getResponse({}, {});
+    expect(seen[3].effort).toBe("ultra");
+    expect(seen[3].system).not.toContain("## Ultra effort");
+    s.agent = null;
+
+    s.config = { ...s.config, effortLevel: "default" };
+    await s.getResponse({}, {});
+    expect(seen[4].effort).toBe("default");
+    expect(seen[4].system).not.toContain("## Ultra effort");
+  } finally {
+    s._isChild = false;
+    s.agent = null;
+    if (prevActive) s.provider.active = prevActive;
+    else s.provider.active = null;
+    if (prevProvider) s.provider.providers[providerName] = prevProvider;
+    else delete s.provider.providers[providerName];
   }
 });

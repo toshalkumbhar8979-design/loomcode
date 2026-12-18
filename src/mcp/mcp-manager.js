@@ -13,14 +13,26 @@ function mcpFile() {
 const MCP_FILE = path.join(LOOM_DIR, 'mcp.json');
 
 function loadServers() {
-  if (!fs.existsSync(mcpFile())) return { servers: {}, seeded: false };
-  try {
-    const raw = fs.readFileSync(mcpFile(), 'utf8');
-    const data = JSON.parse(raw);
-    return { servers: data.servers || {}, seeded: data.seeded === true };
-  } catch {
-    return { servers: {}, seeded: false };
+  /** @type {Record<string, any>} */
+  let servers = {};
+  let seeded = false;
+  if (fs.existsSync(mcpFile())) {
+    try {
+      const raw = fs.readFileSync(mcpFile(), 'utf8');
+      const data = JSON.parse(raw);
+      servers = data.servers || {};
+      seeded = data.seeded === true;
+    } catch {}
   }
+  // Plugin-provided MCP servers merge underneath the user's mcp.json: an
+  // explicit user entry with the same name always wins.
+  try {
+    const pluginServers = require('../core/plugins').getPluginMcpServers();
+    for (const [name, cfg] of Object.entries(pluginServers)) {
+      if (!servers[name]) servers[name] = cfg;
+    }
+  } catch {}
+  return { servers, seeded };
 }
 
 function saveServers(data) {

@@ -161,7 +161,7 @@ function toolCacheSet(key, value) {
 
 function isToolCacheMutator(name) {
   return name === 'write' || name === 'edit' || name === 'bash' || name === 'sandbox' ||
-    name === 'task' || name === 'spawn_agents' || name === 'mcp' ||
+    name === 'task' || name === 'spawn_agents' || name === 'orchestrate' || name === 'mcp' ||
     (typeof name === 'string' && name.indexOf('mcp__') === 0);
 }
 
@@ -651,7 +651,7 @@ const MODES = ['build', 'plan', 'chat'];
 // Tools that never mutate the filesystem/state — safe to expose in plan mode.
 // task delegates to a read-only-or-not subagent, so from the CALLER's side it
 // is safe in plan mode (the subagent's own tool list gates what it may do).
-const READ_ONLY_TOOLS = ['read', 'glob', 'grep', 'repo_map', 'webfetch', 'websearch', 'todowrite', 'todoread', 'task', 'spawn_agents', 'skill'];
+const READ_ONLY_TOOLS = ['read', 'glob', 'grep', 'repo_map', 'semantic_search', 'webfetch', 'websearch', 'todowrite', 'todoread', 'task', 'spawn_agents', 'skill'];
 
 // Optional path sandbox: when config.sandbox.paths is set, filesystem tools
 // only operate inside those roots (defense in depth on top of permissions).
@@ -1453,6 +1453,39 @@ const TOOLS = {
       }
     }
   },
+  semantic_search: {
+    name: 'semantic_search',
+    description: 'Search the codebase by meaning using a local offline semantic index. Ranks source/docs chunks by identifier and synonym relevance (e.g. "sign in user" finds auth/login code), returns file:line snippets. Use when exact grep terms are unknown; use grep for exact strings. The index updates incrementally and is cached under .loom/. Use action "rebuild" to force a full refresh.',
+    parameters: {
+      query: { type: 'string', required: false, description: 'Conceptual query, e.g. "refresh auth token" or "delete saved session"' },
+      path: { type: 'string', required: false, description: 'Directory to search (defaults to the current working directory)' },
+      limit: { type: 'number', required: false, description: 'Max results (default 8, max 25)' },
+      rebuild: { type: 'boolean', required: false, description: 'Re-index all files before searching' },
+      action: { type: 'string', required: false, description: 'search (default) or rebuild (refresh index without querying)' },
+      maxFiles: { type: 'number', required: false, description: 'Max files to index (default 2000)' },
+    },
+    async execute(params, ctx) {
+      const dir = path.resolve(toolCwd(ctx), params.path || '');
+      if (!pathAllowed(dir)) return { error: sandboxDenied('semantic_search', dir) };
+      try {
+        if (!fsSync.statSync(dir).isDirectory()) return { error: `Not a directory: ${dir}` };
+      } catch {
+        return { error: `Directory not found: ${dir}` };
+      }
+      const semantic = require('../core/semantic-index');
+      const action = String(params.action || 'search').toLowerCase();
+      if (action === 'rebuild' || action === 'index') {
+        return semantic.formatIndexStats(dir, { force: true, maxFiles: params.maxFiles });
+      }
+      const query = String(params.query || '').trim();
+      if (!query) return { error: 'semantic_search needs a non-empty query.' };
+      return semantic.semanticSearch(dir, query, {
+        limit: params.limit,
+        rebuild: params.rebuild === true,
+        maxFiles: params.maxFiles,
+      });
+    }
+  },
   tool_search: {
     name: 'tool_search',
     description: 'Search deferred tools by name or capability and load them for the next turn. Deferred tools are optional built-ins (browser, sandbox, lsp, ask, tasks, mcp) and MCP server tools, which are omitted from the schema when adaptive tool loading is active. Use a concrete tool name or keywords such as "github issue" or "postgres query".',
@@ -1864,6 +1897,64 @@ const TOOLS = {
       return '[batch ' + batchId.slice(0, 8) + ' · ' + results.length + ' agents]\n\n' + sections.join('\n\n');
     }
   },
+  orchestrate: {
+    name: 'orchestrate',
+    description: 'Run a multi-agent implement → review → fix loop. Default action "loop" sends the task to a coder, then a reviewer checks the working-tree changes and returns structured findings; the coder fixes them until the reviewer approves or maxIterations is reached. Use for non-trivial coding tasks that need independent verification. action "review" fans out parallel specialist reviewers (correctness, security, tests by default) over the current changes and returns their findings without editing. The main agent owns the final result: inspect the returned report and verify critical findings.',
+    parameters: {
+      task: { type: 'string', required: true, description: 'Complete implementation task for action=loop, or the review target/instructions for action=review' },
+      action: { type: 'string', required: false, description: '"loop" (default: implementation + review/fix iterations) or "review" (parallel specialist review only)' },
+      maxIterations: { type: 'number', required: false, description: 'Maximum reviewer passes for action=loop (1-5, default 3)' },
+      reviewers: {
+        type: 'array',
+        required: false,
+        description: 'For action=review: optional specialist list, e.g. [{name:"api",focus:"backward compatibility"}] (max 4)',
+        items: {
+          type: 'object',
+          properties: {
+            name: { type: 'string', description: 'Short specialist name' },
+            focus: { type: 'string', description: 'Review focus / instructions' },
+          },
+          required: ['focus'],
+        },
+      },
+      model: { type: 'string', required: false, description: 'Optional model override "provider/model-id" for all subagents' },
+    },
+    async execute(params, ctx) {
+      const { runReviewFixLoop, runParallelReview, formatOrchestrationResult } = require('../core/orchestration');
+      const action = params.action === 'review' ? 'review' : 'loop';
+      const runner = ctx && ctx.orchestrationRunner;
+      try {
+        if (action === 'review') {
+          const res = await runParallelReview({
+            target: params.task,
+            reviewers: Array.isArray(params.reviewers) ? params.reviewers : undefined,
+            model: params.model,
+            parentSession: ctx && ctx.parentSession,
+            signal: ctx && ctx.signal,
+            cwd: ctx && ctx.cwd,
+            onProgress: ctx && ctx.progress,
+            runner,
+          });
+          if (!res.ok && !res.reports.length) return { error: 'Parallel review needs a non-empty task.' };
+          return formatOrchestrationResult(res);
+        }
+        const res = await runReviewFixLoop({
+          task: params.task,
+          maxIterations: params.maxIterations,
+          model: params.model,
+          parentSession: ctx && ctx.parentSession,
+          signal: ctx && ctx.signal,
+          cwd: ctx && ctx.cwd,
+          onProgress: ctx && ctx.progress,
+          runner,
+        });
+        if (!res.ok) return { error: res.error || 'Orchestration failed.' };
+        return formatOrchestrationResult(res);
+      } catch (e) {
+        return { error: e && e.message ? e.message : String(e) };
+      }
+    },
+  },
   browser: {
     name: 'browser',
     description: 'Drive a real headless browser (Playwright). Actions: goto (open an http/https url), click (CSS selector), fill (selector + text), press (key like Enter), text (visible page text + title/url), eval (JS expression in the page context), links (list page links), screenshot (save PNG, returns the file path), close. The browser stays open between calls so you can navigate, interact, and re-read the page. Prefer this over webfetch when the page needs JavaScript rendering or interaction.',
@@ -1946,21 +2037,66 @@ const TOOLS = {
   },
   lsp: {
     name: 'lsp',
-    description: 'Run a Language Server Protocol diagnostic check on a file and return any errors/warnings. When LSP is enabled, write/edit already append diagnostics automatically; use this to re-check a file on demand. Configure which servers run via config.json "lsp": true.',
+    description: 'Language Server Protocol actions: diagnostics (default), rename symbol (applies the workspace edit across files), find references, or list code actions. Requires config.json "lsp": true (or configured servers). Line and character parameters are 1-based. Use rename for safe project-wide symbol refactors; diagnostics also run automatically after write/edit.',
     parameters: {
-      filePath: { type: 'string', required: true, description: 'Absolute path to the file to check' },
+      filePath: { type: 'string', required: true, description: 'Absolute path to the file' },
+      action: { type: 'string', required: false, description: 'diagnostics (default) | rename | references | code_actions' },
+      line: { type: 'number', required: false, description: '1-based line number of the symbol (required for rename/references)' },
+      character: { type: 'number', required: false, description: '1-based column number of the symbol (required for rename/references)' },
+      newName: { type: 'string', required: false, description: 'New symbol name (required for rename)' },
+      apply: { type: 'boolean', required: false, description: 'For rename: apply workspace edits (default true); false previews without writing' },
+      includeDeclaration: { type: 'boolean', required: false, description: 'For references: include the declaration (default true)' },
+      endLine: { type: 'number', required: false, description: 'For code_actions: 1-based end line (defaults to start line)' },
+      endCharacter: { type: 'number', required: false, description: 'For code_actions: 1-based end column (defaults to character)' },
     },
-    async execute(params) {
+    async execute(params, ctx) {
       const lsp = require('../core/lsp');
-      const res = await lsp.checkFile(path.resolve(params.filePath));
-      if (!res.ok) return { error: res.error };
-      const stale = res.fresh === false ? ' [no fresh response; results may be stale]' : '';
-      if (!res.diagnostics.length) return `LSP (${res.id}): no diagnostics for ${params.filePath}${stale}`;
-      const errors = res.diagnostics.filter((d) => d.severity === 'error');
-      const warnings = res.diagnostics.filter((d) => d.severity === 'warning');
-      const lines = res.diagnostics.map((d) =>
-        `${d.severity === 'error' ? 'E' : d.severity === 'warning' ? 'W' : 'I'} ${d.line + 1}:${d.character + 1} [${d.source || res.id}] ${d.message}`);
-      return `LSP (${res.id}) — ${errors.length} error(s), ${warnings.length} warning(s)${stale}:\n` + lines.join('\n');
+      const filePath = path.resolve(toolCwd(ctx), params.filePath);
+      if (!pathAllowed(filePath)) return { error: sandboxDenied('lsp', filePath) };
+      const action = String(params.action || 'diagnostics').toLowerCase().replace(/[-_\s]/g, '');
+      if (action === 'diagnostics' || action === 'check') {
+        const res = await lsp.checkFile(filePath);
+        if (!res.ok) return { error: res.error };
+        const stale = res.fresh === false ? ' [no fresh response; results may be stale]' : '';
+        if (!res.diagnostics.length) return `LSP (${res.id}): no diagnostics for ${params.filePath}${stale}`;
+        const errors = res.diagnostics.filter((d) => d.severity === 'error');
+        const warnings = res.diagnostics.filter((d) => d.severity === 'warning');
+        const lines = res.diagnostics.map((d) =>
+          `${d.severity === 'error' ? 'E' : d.severity === 'warning' ? 'W' : 'I'} ${d.line + 1}:${d.character + 1} [${d.source || res.id}] ${d.message}`);
+        return `LSP (${res.id}) — ${errors.length} error(s), ${warnings.length} warning(s)${stale}:\n` + lines.join('\n');
+      }
+      const line = Number(params.line);
+      const character = Number(params.character);
+      if (!Number.isFinite(line) || !Number.isFinite(character) || line < 1 || character < 1) {
+        return { error: `lsp ${action} needs 1-based line and character (the symbol position).` };
+      }
+      const root = toolCwd(ctx);
+      if (action === 'rename') {
+        const res = await lsp.renameSymbol(filePath, Math.floor(line) - 1, Math.floor(character) - 1, params.newName, {
+          dryRun: params.apply === false,
+          root,
+        });
+        if (!res.ok) return { error: res.error || 'rename failed' };
+        return lsp.formatRenameResult(res, root) + (res.dryRun ? '\nRe-run with apply=true (or omit apply) to write these edits.' : '');
+      }
+      if (action === 'references') {
+        const res = await lsp.findReferences(filePath, Math.floor(line) - 1, Math.floor(character) - 1, {
+          includeDeclaration: params.includeDeclaration !== false,
+        });
+        if (!res.ok) return { error: res.error || 'references failed' };
+        return lsp.formatReferencesResult(res, root);
+      }
+      if (action === 'codeactions') {
+        const endLine = Number.isFinite(Number(params.endLine)) && Number(params.endLine) >= 1 ? Math.floor(Number(params.endLine)) - 1 : Math.floor(line) - 1;
+        const endCharacter = Number.isFinite(Number(params.endCharacter)) && Number(params.endCharacter) >= 1 ? Math.floor(Number(params.endCharacter)) - 1 : Math.floor(character) - 1;
+        const res = await lsp.getCodeActions(filePath, {
+          start: { line: Math.floor(line) - 1, character: Math.floor(character) - 1 },
+          end: { line: endLine, character: endCharacter },
+        });
+        if (!res.ok) return { error: res.error || 'code actions failed' };
+        return lsp.formatCodeActionsResult(res);
+      }
+      return { error: `Unknown lsp action "${params.action}". Use diagnostics, rename, references, or code_actions.` };
     }
   },
 };
@@ -1988,9 +2124,24 @@ function toolDefinition(tool) {
   };
 }
 
-function getToolDefinitions(mode = 'build') {
+function getBuiltinToolDefinitions(mode = 'build') {
   const names = mode === 'chat' ? [] : mode === 'plan' ? READ_ONLY_TOOLS : BASE_TOOL_NAMES;
   return names.map(t => toolDefinition(TOOLS[t]));
+}
+
+function getPluginToolDefs() {
+  try {
+    return /** @type {Array<any>} */ (require('../core/plugins').getPluginToolDefinitions());
+  } catch {
+    return [];
+  }
+}
+
+function getToolDefinitions(mode = 'build') {
+  const base = getBuiltinToolDefinitions(mode);
+  if (mode !== 'build') return base;
+  const pluginDefs = getPluginToolDefs();
+  return pluginDefs.length ? base.concat(pluginDefs) : base;
 }
 
 function searchToolDefs(defs, query, limit = 5) {
@@ -2093,10 +2244,25 @@ async function executeTool(toolName, params, mode = 'build', ctx = null) {
       return { error: truncateToolText('MCP error: ' + e.message) };
     }
   }
+  if (toolName && toolName.indexOf('plugin__') === 0) {
+    try {
+      const plugins = require('../core/plugins');
+      const timeoutMs = Number(ctx && ctx.toolTimeoutMs) || 180000;
+      const res = await withDeadline('Plugin tool "' + toolName + '"', timeoutMs, ctx && ctx.signal, () =>
+        plugins.executePluginTool(toolName, params || {}, ctx)
+      );
+      toolCacheBump();
+      if (res && typeof res === 'object' && res.error) return { error: truncateToolText(String(res.error)) };
+      return { result: typeof res === 'string' ? truncateToolText(res) : res };
+    } catch (e) {
+      toolCacheBump();
+      return { error: truncateToolText('Plugin error: ' + (e && e.message ? e.message : String(e))) };
+    }
+  }
   const tool = TOOLS[toolName];
   if (!tool) return { error: `Unknown tool: ${toolName}` };
   try {
-    const timeoutMs = toolName === 'task'
+    const timeoutMs = toolName === 'task' || toolName === 'orchestrate'
       ? (Number(ctx && ctx.subagentTimeoutMs) || 900000)
       : (Number(ctx && ctx.toolTimeoutMs) || 180000);
     const result = await withDeadline('Tool "' + toolName + '"', timeoutMs, ctx && ctx.signal, (signal) =>
@@ -2133,9 +2299,13 @@ function mcpDefsFrom(servers, mcp) {
 
 async function getAllToolDefinitions(mode = 'build') {
   if (mode === 'chat') return [];
-  // Tool schemas are static - build the base list once per mode.
-  const base = baseDefsCache[mode] || (baseDefsCache[mode] = getToolDefinitions(mode));
-  if (mode === 'plan') return base; // no MCP tools in plan mode (unknown side effects)
+  // Built-in tool schemas are static - build the base list once per mode.
+  // Plugin and MCP schemas are appended dynamically so new plugins/servers
+  // become visible without restarting the process.
+  const base = baseDefsCache[mode] || (baseDefsCache[mode] = getBuiltinToolDefinitions(mode));
+  if (mode === 'plan') return base; // no MCP/plugin tools in plan mode (unknown side effects)
+  const pluginDefs = getPluginToolDefs();
+  const withPlugins = pluginDefs.length ? base.concat(pluginDefs) : base;
   try {
     const mcp = require('../mcp/mcp-client');
     // Warm discovery started at session boot. Wait at most 2s on the first
@@ -2149,15 +2319,15 @@ async function getAllToolDefinitions(mode = 'build') {
       ]);
       if (servers == null) mcpFirstWaitTimedOut = true;
     }
-    if (!servers || !servers.length) return base;
+    if (!servers || !servers.length) return withPlugins;
     const fingerprint = JSON.stringify(servers.map((s) => [s.server, (s.tools || []).map((t) => t.name)]));
-    if (mcpDefsCache && fingerprint === mcpDefsFingerprint) return base.concat(mcpDefsCache);
+    if (mcpDefsCache && fingerprint === mcpDefsFingerprint) return withPlugins.concat(mcpDefsCache);
     const mcpDefs = mcpDefsFrom(servers, mcp);
     mcpDefsCache = mcpDefs;
     mcpDefsFingerprint = fingerprint;
-    return base.concat(mcpDefs);
+    return withPlugins.concat(mcpDefs);
   } catch (e) {
-    return base;
+    return withPlugins;
   }
 }
 

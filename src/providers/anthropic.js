@@ -1,6 +1,7 @@
 const { getApiKey, getBaseUrl } = require('../config/settings');
 const { ensureFreshAuth, credentialFor } = require('../auth');
 const { imageBase64, fileTextBlock } = require('../core/attachments');
+const { getEffortCapability, resolveEffort } = require('./effort');
 
 function getKey() {
   return getApiKey('anthropic') || process.env.ANTHROPIC_API_KEY || process.env.CLAUDE_API_KEY;
@@ -93,7 +94,8 @@ function formatUserContent(m) {
  * @property {number=} temperature
  * @property {Array<Object>=} tools
  * @property {Object=} tool_choice
- * @property {{ type: 'enabled', budget_tokens: number }=} thinking
+ * @property {{ type: 'adaptive' }|{ type: 'enabled', budget_tokens: number }=} thinking
+ * @property {{ effort: string }=} output_config
  * @property {boolean=} cache
  */
 
@@ -195,21 +197,32 @@ function buildBody(messages, options) {
   // Extended thinking (Claude reasons BEFORE every reply, including after
   // each tool result — the opencode-style multi-pass thinking). Only enabled
   // when the active model supports it (options.reasoning set by the session
-  // from the model's 'reasoning' tag). Anthropic requires temperature unset
-  // and max_tokens comfortably above the budget. A forced tool choice is
-  // incompatible with thinking, so drop thinking for that one retry.
+  // from the model's 'reasoning' tag). Newer models use adaptive thinking and
+  // reject the legacy enabled/budget_tokens form; older models still take an
+  // explicit budget. A forced tool choice is incompatible with thinking, so
+  // drop thinking for that one retry. Effort (output_config.effort) is
+  // independent and still applies.
+  const cap = getEffortCapability('anthropic', options.model);
+  const effort = resolveEffort('anthropic', options.model, options.effort === undefined ? 'default' : options.effort);
   if (options.reasoning && options.toolChoice !== 'required') {
-    let maxTokens = options.maxTokens || 8192;
-    // Explicit per-turn budget (/think low|medium|high) wins over the default.
-    const budget = options.thinkingBudget
-      ? Math.min(32768, Math.max(1024, Number(options.thinkingBudget)))
-      : Math.min(8192, Math.max(1024, maxTokens - 4096));
-    // budget_tokens must be strictly less than max_tokens (API requirement),
-    // so lift max_tokens when a small configured limit would collide.
-    if (budget >= maxTokens) maxTokens = budget + 1;
-    body.max_tokens = maxTokens;
-    body.thinking = { type: 'enabled', budget_tokens: budget };
     delete body.temperature;
+    if (cap && cap.adaptiveThinking) {
+      body.thinking = { type: 'adaptive' };
+    } else {
+      let maxTokens = options.maxTokens || 8192;
+      // Explicit per-turn budget (/think low|medium|high) wins over the default.
+      const budget = options.thinkingBudget
+        ? Math.min(32768, Math.max(1024, Number(options.thinkingBudget)))
+        : Math.min(8192, Math.max(1024, maxTokens - 4096));
+      // budget_tokens must be strictly less than max_tokens (API requirement),
+      // so lift max_tokens when a small configured limit would collide.
+      if (budget >= maxTokens) maxTokens = budget + 1;
+      body.max_tokens = maxTokens;
+      body.thinking = { type: 'enabled', budget_tokens: budget };
+    }
+  }
+  if (effort.supported && effort.wire) {
+    body.output_config = { effort: effort.wire };
   }
 
   if (options.tools && options.tools.length) {

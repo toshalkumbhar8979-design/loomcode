@@ -3,6 +3,7 @@ const { ensureFreshAuth, credentialFor, isChatGPT } = require('../auth');
 const { decodeJwt } = require('../auth/oauth');
 const { wrapErr, withTimeout, isAbortError } = require('./openai-compat');
 const { imageDataUrl, fileTextBlock } = require('../core/attachments');
+const { resolveEffort } = require('./effort');
 
 const DEFAULT_BASE_URL = 'https://chatgpt.com/backend-api/codex';
 const SESSION_ID = crypto.randomUUID();
@@ -117,8 +118,11 @@ function buildRequest(messages, options) {
   });
   if (options.system) body.instructions = options.system;
   if (Number(options.maxTokens) > 0) body.max_output_tokens = Number(options.maxTokens);
-  if (options.reasoning) {
-    body.reasoning = { effort: 'high', summary: 'auto' };
+  const fallbackLevel = options.effort === undefined ? (options.reasoning ? 'high' : 'default') : options.effort;
+  const effort = resolveEffort('openai', options.model, fallbackLevel);
+  if (options.reasoning || effort.wire) {
+    body.reasoning = { summary: 'auto' };
+    if (effort.wire) body.reasoning.effort = effort.wire;
   }
   if (!body.tools || !body.tools.length) {
     delete body.tools;

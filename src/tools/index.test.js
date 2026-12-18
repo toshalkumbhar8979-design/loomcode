@@ -27,7 +27,7 @@ function tmpFile(name, content) {
 
 test("getToolDefinitions: build exposes all base tools", () => {
   const defs = tools.getToolDefinitions("build");
-  expect(defs.map((d) => d.name).sort()).toEqual(["ask", "bash", "browser", "edit", "glob", "grep", "lsp", "mcp", "read", "repo_map", "sandbox", "skill", "spawn_agents", "task", "tasks", "todoread", "todowrite", "tool_search", "webfetch", "websearch", "write"]);
+  expect(defs.map((d) => d.name).sort()).toEqual(["ask", "bash", "browser", "edit", "glob", "grep", "lsp", "mcp", "orchestrate", "read", "repo_map", "sandbox", "semantic_search", "skill", "spawn_agents", "task", "tasks", "todoread", "todowrite", "tool_search", "webfetch", "websearch", "write"]);
   for (const d of defs) {
     expect(d.description).toBeTruthy();
     expect(d.input_schema).toBeTruthy();
@@ -37,7 +37,7 @@ test("getToolDefinitions: build exposes all base tools", () => {
 
 test("getToolDefinitions: plan exposes read-only tools + task, chat none", () => {
   const plan = tools.getToolDefinitions("plan");
-  expect(plan.map((d) => d.name).sort()).toEqual(["glob", "grep", "read", "repo_map", "skill", "spawn_agents", "task", "todoread", "todowrite", "webfetch", "websearch"]);
+  expect(plan.map((d) => d.name).sort()).toEqual(["glob", "grep", "read", "repo_map", "semantic_search", "skill", "spawn_agents", "task", "todoread", "todowrite", "webfetch", "websearch"]);
   expect(tools.getToolDefinitions("chat")).toEqual([]);
 });
 
@@ -483,6 +483,24 @@ test("repo_map: ranks files and symbols, skips node_modules", async () => {
   expect(out).toContain("src/auth.js");
   expect(out).toContain("L1 function login");
   expect(out).not.toContain("node_modules");
+});
+
+test("semantic_search: conceptual search, rebuild, no query error, sandbox", async () => {
+  const dir = path.join(tmpDir, "semantic-tool");
+  fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "src", "auth.js"), "export function loginUser(name, password) { return issueToken(name); }\n", "utf8");
+  fs.writeFileSync(path.join(dir, "src", "math.js"), "export function addNumbers(a, b) { return a + b; }\n", "utf8");
+  const res = await tools.executeTool("semantic_search", { path: dir, query: "authenticate credentials token" });
+  expect(res.error).toBeUndefined();
+  expect(String(res.result)).toContain("Semantic search:");
+  expect(String(res.result)).toContain("src/auth.js:");
+  expect(fs.existsSync(path.join(dir, ".loom", "semantic-index.json"))).toBe(true);
+  const rebuilt = await tools.executeTool("semantic_search", { path: dir, action: "rebuild" });
+  expect(String(rebuilt.result)).toContain("Semantic index: 2 file(s)");
+  const missing = await tools.executeTool("semantic_search", { path: dir, query: "   " });
+  expect(missing.error).toContain("non-empty query");
+  const noDir = await tools.executeTool("semantic_search", { path: path.join(dir, "nope"), query: "x" });
+  expect(noDir.error).toContain("Directory not found");
 });
 
 test("read: cache reflects file changes", async () => {

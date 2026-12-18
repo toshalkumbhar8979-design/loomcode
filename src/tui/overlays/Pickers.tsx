@@ -12,6 +12,9 @@ import {
 } from "../store.ts";
 import { loadConfig, saveConfig, getBaseUrl, setBaseUrl } from "../../config/settings.js";
 import { BUILTIN_PROVIDERS, mergeCustomProviders, isCustomProvider } from "../../providers/index.js";
+import {
+  getEffortLevels, resolveEffort, normalizeEffort, isEffortLevel,
+} from "../../providers/effort.js";
 import { customProviderId, normalizeBaseUrl } from "../../providers/custom.js";
 import { saveCredential } from "../../auth/store.js";
 import { hasAuth } from "../../auth/index.js";
@@ -60,8 +63,77 @@ export function openModelPicker() {
       sess.setModel(provider, val);
       refreshProviderState(); closeModal();
       showToast("Model: " + provider + " -> " + val, "ok");
+      if (getEffortLevels(provider, val).length) openEffortPicker(provider, val);
     },
   });
+}
+
+export const EFFORT_LABELS: Record<string, string> = {
+  default: "Default",
+  low: "Low",
+  medium: "Medium",
+  high: "High",
+  xhigh: "Extra High",
+  max: "Max",
+  ultra: "Ultra",
+};
+
+export function effortLevelLabel(level: string): string {
+  const key = normalizeEffort(level);
+  return EFFORT_LABELS[key] || key;
+}
+
+function effortLevelSub(level: string, provider: string, model: string): string {
+  if (level === "default") return "model default";
+  if (level === "ultra") return "proactive subagents";
+  if (level === "xhigh") {
+    const r = resolveEffort(provider, model, level);
+    if (r.wire && r.wire !== "xhigh") return "maps to " + r.wire;
+    return "extra reasoning depth";
+  }
+  if (level === "max") return "deepest single-model effort";
+  if (level === "high") return "deep reasoning";
+  if (level === "medium") return "balanced reasoning";
+  if (level === "low") return "quick reasoning";
+  return "";
+}
+
+export function openEffortPicker(provider?: string, model?: string): boolean {
+  const sess = getSession();
+  const cfg = loadConfig();
+  const pv = provider || sess.config?.provider || sess.provider?.active?.name || cfg.provider || "";
+  const md = model || sess.config?.model?.[pv] || cfg.model?.[pv] || "";
+  const levels = getEffortLevels(pv, md);
+  if (!levels.length) return false;
+  const current = normalizeEffort(cfg.effortLevel || "default");
+  const opts = levels.map((level: any) => {
+    const sub = effortLevelSub(level, pv, md);
+    return {
+      label: EFFORT_LABELS[level] || level,
+      value: level,
+      sub: level === current ? (sub ? "current · " + sub : "current") : sub,
+    };
+  });
+  openModal({
+    type: "select", title: "Select Effort", options: opts, searchable: false,
+    onPick(val: string) {
+      const chosen = normalizeEffort(val);
+      if (!isEffortLevel(chosen)) return;
+      const c = loadConfig();
+      c.effortLevel = chosen;
+      saveConfig(c);
+      const live = getSession();
+      live.refresh();
+      refreshProviderState(); closeModal();
+      const r = resolveEffort(pv, md, chosen);
+      const clamped = r.supported && r.requested !== r.effective;
+      showToast(
+        "Effort: " + effortLevelLabel(chosen) + (clamped ? " (effective: " + effortLevelLabel(r.effective) + ")" : ""),
+        "ok",
+      );
+    },
+  });
+  return true;
 }
 
 export function openKeyModal(provider: string) {
